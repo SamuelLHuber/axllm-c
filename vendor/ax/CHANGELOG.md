@@ -1,5 +1,27 @@
 # Changelog
 
+## [25.4.15](https://github.com/ax-llm/ax/compare/25.4.14...25.4.15) (2026-11-29)
+
+### Features
+
+* preserve multimodal tool results across Ax languages ([#925](https://github.com/ax-llm/ax/issues/925)) ([4e5842d](https://github.com/ax-llm/ax/commit/4e5842d26f701a876fc7ccb8959551c4d98ed2c0)), closes [#496](https://github.com/ax-llm/ax/issues/496)
+
+### Bug Fixes
+
+* **release:** generate the upcoming changelog range ([#924](https://github.com/ax-llm/ax/issues/924)) ([118ccc8](https://github.com/ax-llm/ax/commit/118ccc8376e3e004d4085e7853f5abbc299a6926))
+
+## [25.4.14](https://github.com/ax-llm/ax/compare/25.4.13...25.4.14) (2026-11-28)
+
+### Features
+
+* **bedrock:** add GPT-6.2 Sol and GPT-6.2 Astra to AxAIBedrock ([#921](https://github.com/ax-llm/ax/issues/921)) ([703f23f](https://github.com/ax-llm/ax/commit/703f23f20ab113da8fcbff650f163cf8039a9ef3))
+* complete execution guard and AxIR backlog parity ([#922](https://github.com/ax-llm/ax/issues/922)) ([7764cd1](https://github.com/ax-llm/ax/commit/7764cd1f9136d3de0ec52b351ff92222f75e9424))
+
+### Bug Fixes
+
+* **agent:** forward contextOptions.description to distiller ([#919](https://github.com/ax-llm/ax/issues/919)) ([e586d0d](https://github.com/ax-llm/ax/commit/e586d0d651c588d41c61166b107f4bd1843c87cc))
+* **util:** treat falsy values and keys as real LRU cache entries ([#916](https://github.com/ax-llm/ax/issues/916)) ([f60ce12](https://github.com/ax-llm/ax/commit/f60ce12a5a7a0de6d7bf420400ca77934ea61504))
+
 ## [25.4.13](https://github.com/ax-llm/ax/compare/25.4.12...25.4.13) (2026-11-18)
 
 ### Features

@@ -86,6 +86,12 @@ def _core_string_split(value, sep):
 AxUsageContext = dict[str, Any]
 AxUsageEvent = dict[str, Any]
 AxUsageObserver = Callable[[AxUsageEvent], Any]
+AxBeforeExecutionEvent = dict[str, Any]
+AxBeforeExecution = Callable[[AxBeforeExecutionEvent], bool | None]
+
+
+class AxExecutionDeniedError(RuntimeError):
+    """A process-wide execution policy denied an Ax operation."""
 
 
 class AxCancellationToken:
@@ -481,6 +487,41 @@ def _runtime_hook_scope(
 
 _usage_observer_lock = threading.RLock()
 _usage_observer: AxUsageObserver | None = None
+_before_execution: AxBeforeExecution | None = None
+
+
+def set_before_execution(guard: AxBeforeExecution | None) -> None:
+    """Install a synchronous process-wide execution guard, or clear it with None."""
+    global _before_execution
+    with _usage_observer_lock:
+        _before_execution = guard
+
+
+def _check_execution(operation, options, **metadata):
+    with _usage_observer_lock:
+        guard = _before_execution
+    if guard is None:
+        return
+    try:
+        event = copy.deepcopy(build_before_execution_event(operation, options, metadata))
+        decision = guard(event)
+        if decision is not None and not isinstance(decision, bool):
+            if hasattr(decision, "close"):
+                decision.close()
+            raise TypeError("The execution guard must return bool or None")
+    except Exception as error:
+        raise AxExecutionDeniedError(f"Ax execution denied for {operation}") from error
+    if decision is False:
+        raise AxExecutionDeniedError(f"Ax execution denied for {operation}")
+
+
+def _check_program_execution(operation, client, defaults, options, program_id, streaming):
+    if _before_execution is None:
+        return
+    service_options = getattr(client, "get_options", lambda: {})()
+    attributed = inherit_usage_context(defaults, options)
+    _check_execution(operation, inherit_usage_context(service_options, attributed),
+        programId=program_id, streaming=streaming)
 
 
 def set_usage_observer(observer: AxUsageObserver | None) -> None:
@@ -1143,14 +1184,7 @@ class AxBaseAI(AIClient):
 
     def _merged_options(self, options: dict[str, Any] | None = None) -> dict[str, Any]:
         call_options = _strip_runtime_hooks(options)
-        merged = {**self.options, **call_options}
-        default_context = self.options.get("usage_context") or self.options.get("usageContext")
-        call_context = call_options.get("usage_context") or call_options.get("usageContext")
-        context = merge_usage_context(default_context, call_context)
-        if context:
-            merged["usage_context"] = context
-            merged["usageContext"] = context
-        return merged
+        return merge_attributed_options(self.options, call_options)
 
     def _resolve_model_key(self, request: dict[str, Any], options: dict[str, Any] | None, embed: bool = False):
         # A key from the client's model list stands for that entry's model and
@@ -1178,6 +1212,7 @@ class AxBaseAI(AIClient):
             self.last_used_chat_model = model
             self.last_used_model_config = copy.deepcopy(model_config)
             streaming = bool(model_config.get("stream"))
+            _check_execution("chat", merged_options, provider=self.name, model=str(model), streaming=streaming)
             attributes = {"ax.operation": "chat", "ax.ai": self.name, "ax.model": str(model), "ax.streaming": streaming}
             span = _start_runtime_span(hooks, "ax_llm_chat", "client", attributes)
             _record_runtime_metric(hooks.meter, "counter", "ax_llm_requests_total", 1, _labeled(attributes, self.options, options, False))
@@ -1219,6 +1254,7 @@ class AxBaseAI(AIClient):
             req = {**request, "texts": list(texts), "embed_model": embed_model}
             self.last_used_embed_model = embed_model
             merged_options = self._merged_options(options)
+            _check_execution("embed", merged_options, provider=self.name, model=str(embed_model), streaming=False)
             attributes = {"ax.operation": "embed", "ax.ai": self.name, "ax.model": str(embed_model), "ax.streaming": False}
             span = _start_runtime_span(hooks, "ax_llm_embed", "client", attributes)
             _record_runtime_metric(hooks.meter, "counter", "ax_llm_requests_total", 1, _labeled(attributes, self.options, options, False))
@@ -1569,6 +1605,7 @@ class ProviderOperationClient(AxBaseAI):
         provider_require_expensive_model_confirmation(self._model_catalog_provider(), str(model or ""), self.options, _strip_runtime_hooks(options))
         model_config = merge_model_config(self.model_config, req.get("model_config"), merged_options)
         model_config["stream"] = True
+        _check_execution("chat", merged_options, provider=self.name, model=str(model), streaming=True)
         req = {**req, "model": model, "model_config": model_config}
         self.last_used_chat_model = model
         self.last_used_model_config = copy.deepcopy(model_config)
@@ -1650,9 +1687,10 @@ class ProviderOperationClient(AxBaseAI):
 
     def transcribe(self, request: dict[str, Any], options: dict[str, Any] | None = None):
         cancellation = _check_cancelled(options)
-        payload = provider_build_transcribe_request(self.profile, request)
         descriptor = provider_operation_descriptor(self.profile, "transcribe")
         model = request.get("model") or descriptor.get("defaultModel") or self.model
+        _check_execution("transcribe", self._merged_options(options), provider=self.name, model=str(model))
+        payload = provider_build_transcribe_request(self.profile, request)
         body_key = "data" if descriptor.get("body") == "multipart" else "json"
         query = payload.pop("query", None) or {}
         endpoint = self._operation_path("transcribe", model)
@@ -1666,9 +1704,10 @@ class ProviderOperationClient(AxBaseAI):
 
     def speak(self, request: dict[str, Any], options: dict[str, Any] | None = None):
         cancellation = _check_cancelled(options)
-        payload = provider_build_speak_request(self.profile, request)
         descriptor = provider_operation_descriptor(self.profile, "speak")
         model = request.get("model") or descriptor.get("defaultModel") or self.model
+        _check_execution("speak", self._merged_options(options), provider=self.name, model=str(model))
+        payload = provider_build_speak_request(self.profile, request)
         body_key = "data" if descriptor.get("body") == "multipart" else "json"
         binary_response = descriptor.get("response") == "binary"
         raw = self._request_json(self._operation_path("speak", model), payload, stream=False, body_key=body_key, binary_response=binary_response, method=self._operation_method("speak"), operation="speak", cancellation=cancellation, error_options=self._merged_options(options))
@@ -4319,6 +4358,44 @@ def typesafe_validate_entry(value: Any, context: str) -> None:
     return None
 
 
+def _tool_result_part_text_impl(part: Any) -> str:
+    _core_coverage_mark("_tool_result_part_text_impl")
+    kind = _core_get(part, "type", None)
+    is_text = _core_eq(kind, "text")
+    if is_text:
+        text = _core_get(part, "text", "")
+        return text
+    else:
+        pass
+    is_image = _core_eq(kind, "image")
+    if is_image:
+        mime = _core_get(part, "mimeType", None)
+        fallback = _core_string_format("[Tool image result: {}]", mime)
+        text = _core_get(part, "altText", fallback)
+        return text
+    else:
+        pass
+    is_audio = _core_eq(kind, "audio")
+    if is_audio:
+        mime = _core_get(part, "mimeType", "application/octet-stream")
+        fallback = _core_string_format("[Tool audio result: {}]", mime)
+        text = _core_get(part, "transcription", fallback)
+        return text
+    else:
+        pass
+    is_file = _core_eq(kind, "file")
+    if is_file:
+        mime = _core_get(part, "mimeType", None)
+        name = _core_get(part, "filename", "file")
+        fallback = _core_string_format("[Tool file result: {} ({})]", name, mime)
+        text = _core_get(part, "extractedText", fallback)
+        return text
+    else:
+        pass
+    text = _url_part_text_impl(part)
+    return text
+
+
 def typesafe_utf8_size(text: str) -> i64:
     _core_coverage_mark("typesafe_utf8_size")
     size = _core_string_utf8_length(text)
@@ -4671,6 +4748,68 @@ def typesafe_validate_assets(request: Any) -> None:
     return None
 
 
+def _openai_apply_model_config_impl(payload: Any, model_config: Any) -> None:
+    _core_coverage_mark("_openai_apply_model_config_impl")
+    _openai_copy_config_key_impl(payload, model_config, "max_tokens", "max_completion_tokens")
+    _openai_copy_config_key_impl(payload, model_config, "maxTokens", "max_completion_tokens")
+    _openai_copy_config_key_impl(payload, model_config, "temperature", "temperature")
+    _openai_copy_config_key_impl(payload, model_config, "top_p", "top_p")
+    _openai_copy_config_key_impl(payload, model_config, "topP", "top_p")
+    _openai_copy_config_key_impl(payload, model_config, "n", "n")
+    _openai_copy_config_key_impl(payload, model_config, "presence_penalty", "presence_penalty")
+    _openai_copy_config_key_impl(payload, model_config, "presencePenalty", "presence_penalty")
+    _openai_copy_config_key_impl(payload, model_config, "frequency_penalty", "frequency_penalty")
+    _openai_copy_config_key_impl(payload, model_config, "frequencyPenalty", "frequency_penalty")
+    _openai_copy_config_key_impl(payload, model_config, "reasoning_effort", "reasoning_effort")
+    _openai_copy_config_key_impl(payload, model_config, "reasoningEffort", "reasoning_effort")
+    budget_snake = _core_get(model_config, "thinking_token_budget", None)
+    budget = _core_get(model_config, "thinkingTokenBudget", budget_snake)
+    has_budget = _core_is_not_none(budget)
+    if has_budget:
+        model = _core_get(payload, "model", "")
+        effort = openai_chat_reasoning_effort(model, budget)
+        has_effort = _core_is_not_none(effort)
+        if has_effort:
+            payload["reasoning_effort"] = effort
+        else:
+            _core_map_delete(payload, "reasoning_effort")
+    else:
+        pass
+    stop_snake = _core_get(model_config, "stop_sequences", None)
+    stop = _core_get(model_config, "stopSequences", stop_snake)
+    has_stop = _core_truthy(stop)
+    if has_stop:
+        payload["stop"] = stop
+    else:
+        pass
+    stream = _core_get(model_config, "stream", None)
+    is_stream = _core_truthy(stream)
+    if is_stream:
+        payload["stream"] = True
+        stream_options = {}
+        stream_options["include_usage"] = True
+        payload["stream_options"] = stream_options
+    else:
+        pass
+    configured_model = _core_get(payload, "model", "")
+    gpt6 = _openai_is_gpt6_family_impl(configured_model)
+    if gpt6:
+        _core_map_delete(payload, "temperature")
+        _core_map_delete(payload, "top_p")
+    else:
+        pass
+    astra = _openai_is_gpt6_astra_impl(configured_model)
+    if astra:
+        _core_map_delete(payload, "presence_penalty")
+        _core_map_delete(payload, "frequency_penalty")
+        _core_map_delete(payload, "logprobs")
+        _core_map_delete(payload, "top_logprobs")
+        _core_map_delete(payload, "n")
+    else:
+        pass
+    return None
+
+
 def resolve_model_key(client_options: Any, request: Any, options: Any, default_model: Any, embed: bool) -> Any:
     _core_coverage_mark("resolve_model_key")
     options = provider_normalize_call_options(options)
@@ -4766,68 +4905,6 @@ def resolve_model_key(client_options: Any, request: Any, options: Any, default_m
     out["request"] = resolved
     out["options"] = call_options
     return out
-
-
-def _openai_apply_model_config_impl(payload: Any, model_config: Any) -> None:
-    _core_coverage_mark("_openai_apply_model_config_impl")
-    _openai_copy_config_key_impl(payload, model_config, "max_tokens", "max_completion_tokens")
-    _openai_copy_config_key_impl(payload, model_config, "maxTokens", "max_completion_tokens")
-    _openai_copy_config_key_impl(payload, model_config, "temperature", "temperature")
-    _openai_copy_config_key_impl(payload, model_config, "top_p", "top_p")
-    _openai_copy_config_key_impl(payload, model_config, "topP", "top_p")
-    _openai_copy_config_key_impl(payload, model_config, "n", "n")
-    _openai_copy_config_key_impl(payload, model_config, "presence_penalty", "presence_penalty")
-    _openai_copy_config_key_impl(payload, model_config, "presencePenalty", "presence_penalty")
-    _openai_copy_config_key_impl(payload, model_config, "frequency_penalty", "frequency_penalty")
-    _openai_copy_config_key_impl(payload, model_config, "frequencyPenalty", "frequency_penalty")
-    _openai_copy_config_key_impl(payload, model_config, "reasoning_effort", "reasoning_effort")
-    _openai_copy_config_key_impl(payload, model_config, "reasoningEffort", "reasoning_effort")
-    budget_snake = _core_get(model_config, "thinking_token_budget", None)
-    budget = _core_get(model_config, "thinkingTokenBudget", budget_snake)
-    has_budget = _core_is_not_none(budget)
-    if has_budget:
-        model = _core_get(payload, "model", "")
-        effort = openai_chat_reasoning_effort(model, budget)
-        has_effort = _core_is_not_none(effort)
-        if has_effort:
-            payload["reasoning_effort"] = effort
-        else:
-            _core_map_delete(payload, "reasoning_effort")
-    else:
-        pass
-    stop_snake = _core_get(model_config, "stop_sequences", None)
-    stop = _core_get(model_config, "stopSequences", stop_snake)
-    has_stop = _core_truthy(stop)
-    if has_stop:
-        payload["stop"] = stop
-    else:
-        pass
-    stream = _core_get(model_config, "stream", None)
-    is_stream = _core_truthy(stream)
-    if is_stream:
-        payload["stream"] = True
-        stream_options = {}
-        stream_options["include_usage"] = True
-        payload["stream_options"] = stream_options
-    else:
-        pass
-    configured_model = _core_get(payload, "model", "")
-    gpt6 = _openai_is_gpt6_family_impl(configured_model)
-    if gpt6:
-        _core_map_delete(payload, "temperature")
-        _core_map_delete(payload, "top_p")
-    else:
-        pass
-    astra = _openai_is_gpt6_astra_impl(configured_model)
-    if astra:
-        _core_map_delete(payload, "presence_penalty")
-        _core_map_delete(payload, "frequency_penalty")
-        _core_map_delete(payload, "logprobs")
-        _core_map_delete(payload, "top_logprobs")
-        _core_map_delete(payload, "n")
-    else:
-        pass
-    return None
 
 
 def decisions_decode_response(raw: Any, questions: Any) -> Any:
@@ -5212,6 +5289,12 @@ def _openai_is_gpt6_family_impl(model: str) -> bool:
     return is_gpt6
 
 
+def _openai_is_gpt6_astra_impl(model: str) -> bool:
+    _core_coverage_mark("_openai_is_gpt6_astra_impl")
+    is_astra = _core_regex_match("^(?:(?:[a-z]+(?:-[a-z]+)*\\.)?openai\\.)?gpt-6-astra($|-)", model)
+    return is_astra
+
+
 def _apply_model_key_option_impl(options: Any, entry: Any, camel: str, snake: str) -> None:
     _core_coverage_mark("_apply_model_key_option_impl")
     call_camel = _core_get(options, camel, None)
@@ -5233,16 +5316,16 @@ def _apply_model_key_option_impl(options: Any, entry: Any, camel: str, snake: st
     return None
 
 
-def _openai_is_gpt6_astra_impl(model: str) -> bool:
-    _core_coverage_mark("_openai_is_gpt6_astra_impl")
-    is_astra = _core_regex_match("^(?:(?:[a-z]+(?:-[a-z]+)*\\.)?openai\\.)?gpt-6-astra($|-)", model)
-    return is_astra
-
-
 def _openai_requires_reasoning_impl(model: str) -> bool:
     _core_coverage_mark("_openai_requires_reasoning_impl")
     requires = _core_regex_match("^(?:(?:[a-z]+(?:-[a-z]+)*\\.)?openai\\.)?gpt-6(?:-astra|\\.1-sol)($|-)", model)
     return requires
+
+
+def _openai_is_bedrock_model_impl(model: str) -> bool:
+    _core_coverage_mark("_openai_is_bedrock_model_impl")
+    is_bedrock = _core_regex_match("^(?:[a-z]+(?:-[a-z]+)*\\.)?openai\\.", model)
+    return is_bedrock
 
 
 def merge_model_config(base: Any, override: Any = None, options: Any = None) -> AxModelConfig:
@@ -5290,12 +5373,6 @@ def merge_model_config(base: Any, override: Any = None, options: Any = None) -> 
     return out
 
 
-def _openai_is_bedrock_model_impl(model: str) -> bool:
-    _core_coverage_mark("_openai_is_bedrock_model_impl")
-    is_bedrock = _core_regex_match("^(?:[a-z]+(?:-[a-z]+)*\\.)?openai\\.", model)
-    return is_bedrock
-
-
 def _openai_supports_breakpoint_caching_impl(model: str) -> bool:
     _core_coverage_mark("_openai_supports_breakpoint_caching_impl")
     is_gpt56 = _openai_is_gpt56_family_impl(model)
@@ -5326,6 +5403,77 @@ def google_decisions_prepare_request(request: Any) -> Any:
     prepared["model_config"] = config
     _core_map_delete(prepared, "modelConfig")
     return prepared
+
+
+def openai_reasoning_effort(model: str, budget: Any) -> Any:
+    _core_coverage_mark("openai_reasoning_effort")
+    is_gpt56 = _openai_is_gpt56_family_impl(model)
+    requires_reasoning = _openai_requires_reasoning_impl(model)
+    is_gpt6 = _openai_is_gpt6_family_impl(model)
+    modern = _core_or(is_gpt56, is_gpt6)
+    is_none = _core_eq(budget, "none")
+    if is_none:
+        if requires_reasoning:
+            none_message = _core_string_format("{} does not support disabling reasoning; use low or higher", model)
+            none_error = _core_runtime_error(none_message)
+            raise none_error
+        else:
+            pass
+        if modern:
+            return "none"
+        else:
+            pass
+        none = _core_none()
+        return none
+    else:
+        pass
+    is_minimal = _core_eq(budget, "minimal")
+    is_low = _core_eq(budget, "low")
+    is_medium = _core_eq(budget, "medium")
+    is_highest = _core_eq(budget, "highest")
+    if modern:
+        if is_minimal:
+            return "low"
+        else:
+            pass
+        if is_low:
+            return "low"
+        else:
+            pass
+        if is_medium:
+            return "medium"
+        else:
+            pass
+        if is_highest:
+            return "max"
+        else:
+            pass
+        return "high"
+    else:
+        pass
+    if is_minimal:
+        return "minimal"
+    else:
+        pass
+    if is_low:
+        return "medium"
+    else:
+        pass
+    if is_highest:
+        return "xhigh"
+    else:
+        pass
+    return "high"
+
+
+def google_decisions_truthy(value: Any) -> bool:
+    _core_coverage_mark("google_decisions_truthy")
+    object = _core_type_is(value, "object")
+    list = _core_type_is(value, "list")
+    collection = _core_or(object, list)
+    truthy = _core_truthy(value)
+    truthy = _core_or(truthy, collection)
+    return truthy
 
 
 def validate_chat_request(request: AxChatRequest) -> None:
@@ -5452,77 +5600,6 @@ def validate_chat_request(request: AxChatRequest) -> None:
         else:
             pass
     return None
-
-
-def openai_reasoning_effort(model: str, budget: Any) -> Any:
-    _core_coverage_mark("openai_reasoning_effort")
-    is_gpt56 = _openai_is_gpt56_family_impl(model)
-    requires_reasoning = _openai_requires_reasoning_impl(model)
-    is_gpt6 = _openai_is_gpt6_family_impl(model)
-    modern = _core_or(is_gpt56, is_gpt6)
-    is_none = _core_eq(budget, "none")
-    if is_none:
-        if requires_reasoning:
-            none_message = _core_string_format("{} does not support disabling reasoning; use low or higher", model)
-            none_error = _core_runtime_error(none_message)
-            raise none_error
-        else:
-            pass
-        if modern:
-            return "none"
-        else:
-            pass
-        none = _core_none()
-        return none
-    else:
-        pass
-    is_minimal = _core_eq(budget, "minimal")
-    is_low = _core_eq(budget, "low")
-    is_medium = _core_eq(budget, "medium")
-    is_highest = _core_eq(budget, "highest")
-    if modern:
-        if is_minimal:
-            return "low"
-        else:
-            pass
-        if is_low:
-            return "low"
-        else:
-            pass
-        if is_medium:
-            return "medium"
-        else:
-            pass
-        if is_highest:
-            return "max"
-        else:
-            pass
-        return "high"
-    else:
-        pass
-    if is_minimal:
-        return "minimal"
-    else:
-        pass
-    if is_low:
-        return "medium"
-    else:
-        pass
-    if is_highest:
-        return "xhigh"
-    else:
-        pass
-    return "high"
-
-
-def google_decisions_truthy(value: Any) -> bool:
-    _core_coverage_mark("google_decisions_truthy")
-    object = _core_type_is(value, "object")
-    list = _core_type_is(value, "list")
-    collection = _core_or(object, list)
-    truthy = _core_truthy(value)
-    truthy = _core_or(truthy, collection)
-    return truthy
 
 
 def decisions_build_chat_request(request: Any, options: Any) -> Any:
@@ -6340,6 +6417,17 @@ def _openai_message_impl(message: Any, reasoning_content_mode: str, reasoning_de
     if is_function:
         out = {}
         result = _core_get(message, "result", "")
+        content = _tool_result_content_impl(message)
+        count = _core_len(content)
+        has_content = _core_gt(count, 0)
+        if has_content:
+            alternatives = []
+            for part in content:
+                alternative = _tool_result_part_text_impl(part)
+                alternatives.append(alternative)
+            result = _core_string_join("\n", alternatives)
+        else:
+            pass
         function_id_snake = _core_get(message, "function_id", None)
         function_id = _core_get(message, "functionId", function_id_snake)
         out["role"] = "tool"
@@ -6358,18 +6446,6 @@ def build_chat_request(service: AxAIService, request: AxChatRequest, options: An
     validate_chat_request(request)
     payload = openai_build_chat_request(request, options, True)
     return payload
-
-
-def normalize_chat_response(raw: Any) -> AxChatResponse:
-    _core_coverage_mark("normalize_chat_response")
-    response = openai_normalize_chat_response(raw)
-    return response
-
-
-def normalize_stream_delta(raw: Any, state: Any) -> AxChatResponse:
-    _core_coverage_mark("normalize_stream_delta")
-    response = openai_normalize_stream_delta(raw, state)
-    return response
 
 
 def typesafe_decode_models(raw: Any) -> Any:
@@ -6393,16 +6469,22 @@ def typesafe_decode_models(raw: Any) -> Any:
     return models
 
 
+def normalize_chat_response(raw: Any) -> AxChatResponse:
+    _core_coverage_mark("normalize_chat_response")
+    response = openai_normalize_chat_response(raw)
+    return response
+
+
+def normalize_stream_delta(raw: Any, state: Any) -> AxChatResponse:
+    _core_coverage_mark("normalize_stream_delta")
+    response = openai_normalize_stream_delta(raw, state)
+    return response
+
+
 def build_embed_request(service: AxAIService, request: AxEmbedRequest, options: Any = None) -> Any:
     _core_coverage_mark("build_embed_request")
     payload = openai_build_embed_request(request)
     return payload
-
-
-def normalize_embed_response(raw: Any) -> AxEmbedResponse:
-    _core_coverage_mark("normalize_embed_response")
-    response = openai_normalize_embed_response(raw)
-    return response
 
 
 def typesafe_build_chat_request(request: Any, options: Any) -> Any:
@@ -6737,6 +6819,12 @@ def typesafe_build_chat_request(request: Any, options: Any) -> Any:
     return payload
 
 
+def normalize_embed_response(raw: Any) -> AxEmbedResponse:
+    _core_coverage_mark("normalize_embed_response")
+    response = openai_normalize_embed_response(raw)
+    return response
+
+
 def normalize_token_usage(usage: Any) -> Any:
     _core_coverage_mark("normalize_token_usage")
     out = {}
@@ -6841,6 +6929,18 @@ def normalize_token_usage(usage: Any) -> Any:
     return out
 
 
+def _tool_result_content_impl(message: Any) -> list[Any]:
+    _core_coverage_mark("_tool_result_content_impl")
+    content = _core_get(message, "content", None)
+    is_list = _core_type_is(content, "list")
+    if is_list:
+        return content
+    else:
+        pass
+    empty = []
+    return empty
+
+
 def _url_part_text_impl(part: Any) -> str:
     _core_coverage_mark("_url_part_text_impl")
     cached_snake = _core_get(part, "cached_content", None)
@@ -6871,142 +6971,6 @@ def _url_part_text_impl(part: Any) -> str:
         pass
     text = _core_string_join("\n", lines)
     return text
-
-
-def _openai_content_part_impl(part: Any) -> Any:
-    _core_coverage_mark("_openai_content_part_impl")
-    type = _core_get(part, "type", None)
-    is_text = _core_eq(type, "text")
-    if is_text:
-        text = _core_get(part, "text", "")
-        out = {}
-        out["type"] = "text"
-        out["text"] = text
-        return out
-    else:
-        pass
-    is_image = _core_eq(type, "image")
-    if is_image:
-        mime_snake = _core_get(part, "mime_type", None)
-        mime_raw = _core_get(part, "mimeType", mime_snake)
-        mime = _core_coalesce(mime_raw, "image/png")
-        image_value = _core_get(part, "image", None)
-        image_raw = _core_get(part, "data", image_value)
-        image = _core_coalesce(image_raw, "")
-        is_data_url = _core_string_starts_with(image, "data:")
-        url = ""
-        if is_data_url:
-            url = image
-        else:
-            url = _core_string_format("data:{};base64,{}", mime, image)
-        details = _core_get(part, "details", "auto")
-        image_url = {}
-        image_url["url"] = url
-        image_url["detail"] = details
-        out = {}
-        out["type"] = "image_url"
-        out["image_url"] = image_url
-        return out
-    else:
-        pass
-    is_audio = _core_eq(type, "audio")
-    if is_audio:
-        audio_alt = _core_get(part, "audio", None)
-        data = _core_get(part, "data", audio_alt)
-        format = _core_get(part, "format", None)
-        audio_mime_snake = _core_get(part, "mime_type", None)
-        audio_mime = _core_get(part, "mimeType", audio_mime_snake)
-        has_audio_format = _core_is_not_none(format)
-        if has_audio_format:
-            pass
-        else:
-            format = _audio_format_from_mime_type_impl(audio_mime)
-        is_wav = _core_eq(format, "wav")
-        is_mp3 = _core_eq(format, "mp3")
-        format_ok = _core_or(is_wav, is_mp3)
-        if format_ok:
-            out = {}
-            out["type"] = "input_audio"
-            input_audio = {}
-            input_audio["data"] = data
-            input_audio["format"] = format
-            out["input_audio"] = input_audio
-            return out
-        else:
-            pass
-        received = "unknown format"
-        has_audio_mime = _core_is_not_none(audio_mime)
-        if has_audio_mime:
-            received = audio_mime
-        else:
-            pass
-        has_resolved_format = _core_is_not_none(format)
-        if has_resolved_format:
-            received = format
-        else:
-            pass
-        audio_message = _core_string_format("OpenAI audio chat input supports only wav and mp3 audio, received {}", received)
-        audio_error = _core_ai_error_unsupported(audio_message)
-        raise audio_error
-    else:
-        pass
-    is_file = _core_eq(type, "file")
-    if is_file:
-        out = {}
-        mime_snake = _core_get(part, "mime_type", "application/octet-stream")
-        mime = _core_get(part, "mimeType", mime_snake)
-        uri_snake = _core_get(part, "file_uri", None)
-        uri = _core_get(part, "fileUri", uri_snake)
-        has_uri = _core_truthy(uri)
-        is_image_file = _core_string_starts_with(mime, "image/")
-        is_video_file = _core_string_starts_with(mime, "video/")
-        is_uri_video = _core_and(is_video_file, has_uri)
-        if is_image_file:
-            out["type"] = "image_url"
-            image_url = {}
-            data = _core_get(part, "data", "")
-            data_url = _core_string_format("data:{};base64,{}", mime, data)
-            resolved_uri = _core_coalesce(uri, data_url)
-            image_url["url"] = resolved_uri
-            image_url["detail"] = "auto"
-            out["image_url"] = image_url
-        else:
-            if is_uri_video:
-                out["type"] = "video_url"
-                video_url = {}
-                video_url["url"] = uri
-                out["video_url"] = video_url
-            else:
-                out["type"] = "file"
-                file = {}
-                if has_uri:
-                    file["file_url"] = uri
-                else:
-                    data = _core_get(part, "data", "")
-                    file_data = _core_string_format("data:{};base64,{}", mime, data)
-                    file["file_data"] = file_data
-                filename = _core_get(part, "filename", None)
-                has_filename = _core_is_not_none(filename)
-                if has_filename:
-                    file["filename"] = filename
-                else:
-                    pass
-                out["file"] = file
-        return out
-    else:
-        pass
-    is_url = _core_eq(type, "url")
-    if is_url:
-        out = {}
-        out["type"] = "text"
-        text = _url_part_text_impl(part)
-        out["text"] = text
-        return out
-    else:
-        pass
-    message = _core_string_format("OpenAI-compatible beta does not support content part type: {}", type)
-    error = _core_ai_error_unsupported(message)
-    raise error
 
 
 def google_decisions_decode_response(raw: Any, questions: Any) -> Any:
@@ -7176,6 +7140,142 @@ def google_decisions_decode_response(raw: Any, questions: Any) -> Any:
     return raw
 
 
+def _openai_content_part_impl(part: Any) -> Any:
+    _core_coverage_mark("_openai_content_part_impl")
+    type = _core_get(part, "type", None)
+    is_text = _core_eq(type, "text")
+    if is_text:
+        text = _core_get(part, "text", "")
+        out = {}
+        out["type"] = "text"
+        out["text"] = text
+        return out
+    else:
+        pass
+    is_image = _core_eq(type, "image")
+    if is_image:
+        mime_snake = _core_get(part, "mime_type", None)
+        mime_raw = _core_get(part, "mimeType", mime_snake)
+        mime = _core_coalesce(mime_raw, "image/png")
+        image_value = _core_get(part, "image", None)
+        image_raw = _core_get(part, "data", image_value)
+        image = _core_coalesce(image_raw, "")
+        is_data_url = _core_string_starts_with(image, "data:")
+        url = ""
+        if is_data_url:
+            url = image
+        else:
+            url = _core_string_format("data:{};base64,{}", mime, image)
+        details = _core_get(part, "details", "auto")
+        image_url = {}
+        image_url["url"] = url
+        image_url["detail"] = details
+        out = {}
+        out["type"] = "image_url"
+        out["image_url"] = image_url
+        return out
+    else:
+        pass
+    is_audio = _core_eq(type, "audio")
+    if is_audio:
+        audio_alt = _core_get(part, "audio", None)
+        data = _core_get(part, "data", audio_alt)
+        format = _core_get(part, "format", None)
+        audio_mime_snake = _core_get(part, "mime_type", None)
+        audio_mime = _core_get(part, "mimeType", audio_mime_snake)
+        has_audio_format = _core_is_not_none(format)
+        if has_audio_format:
+            pass
+        else:
+            format = _audio_format_from_mime_type_impl(audio_mime)
+        is_wav = _core_eq(format, "wav")
+        is_mp3 = _core_eq(format, "mp3")
+        format_ok = _core_or(is_wav, is_mp3)
+        if format_ok:
+            out = {}
+            out["type"] = "input_audio"
+            input_audio = {}
+            input_audio["data"] = data
+            input_audio["format"] = format
+            out["input_audio"] = input_audio
+            return out
+        else:
+            pass
+        received = "unknown format"
+        has_audio_mime = _core_is_not_none(audio_mime)
+        if has_audio_mime:
+            received = audio_mime
+        else:
+            pass
+        has_resolved_format = _core_is_not_none(format)
+        if has_resolved_format:
+            received = format
+        else:
+            pass
+        audio_message = _core_string_format("OpenAI audio chat input supports only wav and mp3 audio, received {}", received)
+        audio_error = _core_ai_error_unsupported(audio_message)
+        raise audio_error
+    else:
+        pass
+    is_file = _core_eq(type, "file")
+    if is_file:
+        out = {}
+        mime_snake = _core_get(part, "mime_type", "application/octet-stream")
+        mime = _core_get(part, "mimeType", mime_snake)
+        uri_snake = _core_get(part, "file_uri", None)
+        uri = _core_get(part, "fileUri", uri_snake)
+        has_uri = _core_truthy(uri)
+        is_image_file = _core_string_starts_with(mime, "image/")
+        is_video_file = _core_string_starts_with(mime, "video/")
+        is_uri_video = _core_and(is_video_file, has_uri)
+        if is_image_file:
+            out["type"] = "image_url"
+            image_url = {}
+            data = _core_get(part, "data", "")
+            data_url = _core_string_format("data:{};base64,{}", mime, data)
+            resolved_uri = _core_coalesce(uri, data_url)
+            image_url["url"] = resolved_uri
+            image_url["detail"] = "auto"
+            out["image_url"] = image_url
+        else:
+            if is_uri_video:
+                out["type"] = "video_url"
+                video_url = {}
+                video_url["url"] = uri
+                out["video_url"] = video_url
+            else:
+                out["type"] = "file"
+                file = {}
+                if has_uri:
+                    file["file_url"] = uri
+                else:
+                    data = _core_get(part, "data", "")
+                    file_data = _core_string_format("data:{};base64,{}", mime, data)
+                    file["file_data"] = file_data
+                filename = _core_get(part, "filename", None)
+                has_filename = _core_is_not_none(filename)
+                if has_filename:
+                    file["filename"] = filename
+                else:
+                    pass
+                out["file"] = file
+        return out
+    else:
+        pass
+    is_url = _core_eq(type, "url")
+    if is_url:
+        out = {}
+        out["type"] = "text"
+        text = _url_part_text_impl(part)
+        out["text"] = text
+        return out
+    else:
+        pass
+    message = _core_string_format("OpenAI-compatible beta does not support content part type: {}", type)
+    error = _core_ai_error_unsupported(message)
+    raise error
+
+
 def merge_usage_context(defaults: Any, overrides: Any) -> Any:
     _core_coverage_mark("merge_usage_context")
     merged = _core_map_merge(defaults, overrides)
@@ -7190,76 +7290,22 @@ def merge_usage_context(defaults: Any, overrides: Any) -> Any:
     return merged
 
 
-def build_usage_event(operation: str, response: Any, options: Any, streaming: bool) -> Any:
-    _core_coverage_mark("build_usage_event")
-    model_usage_snake = _core_get(response, "model_usage", None)
-    top_model_usage = _core_get(response, "modelUsage", model_usage_snake)
-    model_usage = top_model_usage
-    results = _core_get(response, "results", None)
-    for result in results:
-        result_usage_snake = _core_get(result, "model_usage", None)
-        result_usage = _core_get(result, "modelUsage", result_usage_snake)
-        has_result_usage = _core_truthy(result_usage)
-        if has_result_usage:
-            model_usage = result_usage
-        else:
-            pass
-    tokens = _core_get(model_usage, "tokens", None)
-    has_tokens = _core_truthy(tokens)
-    missing_tokens = _core_not(has_tokens)
-    if missing_tokens:
-        none = _core_none()
-        return none
-    else:
-        pass
-    event = {}
-    event["operation"] = operation
-    ai_name = _core_get(model_usage, "ai", None)
-    model = _core_get(model_usage, "model", None)
-    normalized_tokens = normalize_token_usage(tokens)
-    event["ai"] = ai_name
-    event["model"] = model
-    event["tokens"] = normalized_tokens
-    event["streaming"] = streaming
-    usage_context_snake = _core_get(options, "usage_context", None)
-    usage_context = _core_get(options, "usageContext", usage_context_snake)
-    has_context = _core_truthy(usage_context)
+def inherit_usage_context(defaults: Any, overrides: Any) -> Any:
+    _core_coverage_mark("inherit_usage_context")
+    empty = {}
+    merged = _core_map_merge(empty, overrides)
+    default_snake = _core_get(defaults, "usage_context", None)
+    default_context = _core_get(defaults, "usageContext", default_snake)
+    override_snake = _core_get(overrides, "usage_context", None)
+    override_context = _core_get(overrides, "usageContext", override_snake)
+    context = merge_usage_context(default_context, override_context)
+    has_context = _core_truthy(context)
     if has_context:
-        event["context"] = usage_context
+        merged["usage_context"] = context
+        merged["usageContext"] = context
     else:
         pass
-    option_session_snake = _core_get(options, "session_id", None)
-    option_session = _core_get(options, "sessionId", option_session_snake)
-    response_session_snake = _core_get(response, "session_id", None)
-    response_session = _core_get(response, "sessionId", response_session_snake)
-    session_id = _core_coalesce(response_session, option_session)
-    has_session_id = _core_is_not_none(session_id)
-    if has_session_id:
-        event["sessionId"] = session_id
-    else:
-        pass
-    remote_id_snake = _core_get(response, "remote_id", None)
-    remote_id = _core_get(response, "remoteId", remote_id_snake)
-    has_remote_id = _core_is_not_none(remote_id)
-    if has_remote_id:
-        event["remoteId"] = remote_id
-    else:
-        pass
-    remote_request_id_snake = _core_get(response, "remote_request_id", None)
-    remote_request_id = _core_get(response, "remoteRequestId", remote_request_id_snake)
-    has_remote_request_id = _core_is_not_none(remote_request_id)
-    if has_remote_request_id:
-        event["remoteRequestId"] = remote_request_id
-    else:
-        pass
-    remote_session_id_snake = _core_get(response, "remote_session_id", None)
-    remote_session_id = _core_get(response, "remoteSessionId", remote_session_id_snake)
-    has_remote_session_id = _core_is_not_none(remote_session_id)
-    if has_remote_session_id:
-        event["remoteSessionId"] = remote_session_id
-    else:
-        pass
-    return event
+    return merged
 
 
 def decisions_response_context(payload: Any, options: Any, request: Any) -> Any:
@@ -7274,6 +7320,13 @@ def decisions_response_context(payload: Any, options: Any, request: Any) -> Any:
     decision_fields = _core_get(format, "decisionFields", None)
     context["decisionFields"] = decision_fields
     return context
+
+
+def merge_attributed_options(defaults: Any, overrides: Any) -> Any:
+    _core_coverage_mark("merge_attributed_options")
+    attributed = inherit_usage_context(defaults, overrides)
+    merged = _core_map_merge(defaults, attributed)
+    return merged
 
 
 def decisions_normalize_chat_response(raw: Any, context: Any) -> Any:
@@ -7433,21 +7486,95 @@ def decisions_normalize_chat_response(raw: Any, context: Any) -> Any:
     return response
 
 
-def _ai_model_usage_impl(ai_name: str, model: str, usage: Any) -> Any:
-    _core_coverage_mark("_ai_model_usage_impl")
-    has_usage = _core_truthy(usage)
-    missing_usage = _core_not(has_usage)
-    if missing_usage:
+def build_before_execution_event(operation: str, options: Any, metadata: Any) -> Any:
+    _core_coverage_mark("build_before_execution_event")
+    context_snake = _core_get(options, "usage_context", None)
+    context = _core_get(options, "usageContext", context_snake)
+    empty_context = {}
+    usage_context = _core_coalesce(context, empty_context)
+    event = _core_map_merge(metadata, empty_context)
+    event["operation"] = operation
+    event["context"] = usage_context
+    path_snake = _core_get(options, "execution_path", None)
+    path = _core_get(options, "executionPath", path_snake)
+    has_path = _core_is_not_none(path)
+    if has_path:
+        event["executionPath"] = path
+    else:
+        pass
+    return event
+
+
+def build_usage_event(operation: str, response: Any, options: Any, streaming: bool) -> Any:
+    _core_coverage_mark("build_usage_event")
+    model_usage_snake = _core_get(response, "model_usage", None)
+    top_model_usage = _core_get(response, "modelUsage", model_usage_snake)
+    model_usage = top_model_usage
+    results = _core_get(response, "results", None)
+    for result in results:
+        result_usage_snake = _core_get(result, "model_usage", None)
+        result_usage = _core_get(result, "modelUsage", result_usage_snake)
+        has_result_usage = _core_truthy(result_usage)
+        if has_result_usage:
+            model_usage = result_usage
+        else:
+            pass
+    tokens = _core_get(model_usage, "tokens", None)
+    has_tokens = _core_truthy(tokens)
+    missing_tokens = _core_not(has_tokens)
+    if missing_tokens:
         none = _core_none()
         return none
     else:
         pass
-    tokens = normalize_token_usage(usage)
-    out = {}
-    out["ai"] = ai_name
-    out["model"] = model
-    out["tokens"] = tokens
-    return out
+    event = {}
+    event["operation"] = operation
+    ai_name = _core_get(model_usage, "ai", None)
+    model = _core_get(model_usage, "model", None)
+    normalized_tokens = normalize_token_usage(tokens)
+    event["ai"] = ai_name
+    event["model"] = model
+    event["tokens"] = normalized_tokens
+    event["streaming"] = streaming
+    usage_context_snake = _core_get(options, "usage_context", None)
+    usage_context = _core_get(options, "usageContext", usage_context_snake)
+    has_context = _core_truthy(usage_context)
+    if has_context:
+        event["context"] = usage_context
+    else:
+        pass
+    option_session_snake = _core_get(options, "session_id", None)
+    option_session = _core_get(options, "sessionId", option_session_snake)
+    response_session_snake = _core_get(response, "session_id", None)
+    response_session = _core_get(response, "sessionId", response_session_snake)
+    session_id = _core_coalesce(response_session, option_session)
+    has_session_id = _core_is_not_none(session_id)
+    if has_session_id:
+        event["sessionId"] = session_id
+    else:
+        pass
+    remote_id_snake = _core_get(response, "remote_id", None)
+    remote_id = _core_get(response, "remoteId", remote_id_snake)
+    has_remote_id = _core_is_not_none(remote_id)
+    if has_remote_id:
+        event["remoteId"] = remote_id
+    else:
+        pass
+    remote_request_id_snake = _core_get(response, "remote_request_id", None)
+    remote_request_id = _core_get(response, "remoteRequestId", remote_request_id_snake)
+    has_remote_request_id = _core_is_not_none(remote_request_id)
+    if has_remote_request_id:
+        event["remoteRequestId"] = remote_request_id
+    else:
+        pass
+    remote_session_id_snake = _core_get(response, "remote_session_id", None)
+    remote_session_id = _core_get(response, "remoteSessionId", remote_session_id_snake)
+    has_remote_session_id = _core_is_not_none(remote_session_id)
+    if has_remote_session_id:
+        event["remoteSessionId"] = remote_session_id
+    else:
+        pass
+    return event
 
 
 def _openai_tool_call_to_provider_impl(call: Any) -> Any:
@@ -7467,137 +7594,6 @@ def _openai_tool_call_to_provider_impl(call: Any) -> Any:
     function["arguments"] = params
     out = {}
     out["id"] = id
-    out["type"] = "function"
-    out["function"] = function
-    return out
-
-
-def ai_merge_replay_metadata(previous: Any, incoming: Any) -> Any:
-    _core_coverage_mark("ai_merge_replay_metadata")
-    out = _core_map_merge(previous, incoming)
-    empty = []
-    fields = []
-    fields.append("images")
-    fields.append("thought_blocks")
-    fields.append("thoughtBlocks")
-    for field in fields:
-        old = _core_get(previous, field, empty)
-        incoming_items = _core_get(incoming, field, empty)
-        merged = []
-        for item in old:
-            merged.append(item)
-        for item in incoming_items:
-            id = _core_get(item, "id", None)
-            has_id = _core_truthy(id)
-            found = False
-            updated = []
-            for existing in merged:
-                old_id = _core_get(existing, "id", None)
-                same = _core_eq(id, old_id)
-                same = _core_and(same, has_id)
-                if same:
-                    replacement = _core_map_merge(existing, item)
-                    is_image = _core_eq(field, "images")
-                    if is_image:
-                        replacement = item
-                    else:
-                        pass
-                    has_summary = _core_map_contains(item, "summary")
-                    encrypted_snake = _core_map_contains(item, "encrypted_content")
-                    encrypted_camel = _core_map_contains(item, "encryptedContent")
-                    is_complete = _core_or(has_summary, encrypted_snake)
-                    is_complete = _core_or(is_complete, encrypted_camel)
-                    is_complete = _core_or(is_complete, is_image)
-                    if is_complete:
-                        pass
-                    else:
-                        old_data = _core_get(existing, "data", "")
-                        new_data = _core_get(item, "data", "")
-                        data = _core_string_format("{}{}", old_data, new_data)
-                        replacement["data"] = data
-                    updated.append(replacement)
-                    found = True
-                else:
-                    updated.append(existing)
-            if found:
-                pass
-            else:
-                is_image = _core_eq(field, "images")
-                has_encrypted_flag = _core_map_contains(item, "encrypted")
-                no_id = _core_not(has_id)
-                legacy_thought = _core_and(has_encrypted_flag, no_id)
-                not_image = _core_not(is_image)
-                legacy_thought = _core_and(legacy_thought, not_image)
-                if legacy_thought:
-                    delta = []
-                    delta.append(item)
-                    _ai_append_thought_deltas_impl(updated, delta)
-                else:
-                    updated.append(item)
-            merged = updated
-        has_items = _core_truthy(merged)
-        if has_items:
-            out[field] = merged
-        else:
-            pass
-    thought = _core_get(out, "thought", None)
-    show_thought = _core_type_is(thought, "string")
-    if show_thought:
-        snake_blocks = _core_get(out, "thought_blocks", empty)
-        display_blocks = _core_get(out, "thoughtBlocks", snake_blocks)
-        has_display_blocks = _core_truthy(display_blocks)
-        if has_display_blocks:
-            visible_parts = []
-            for block in display_blocks:
-                encrypted = _core_get(block, "encrypted", False)
-                visible = _core_not(encrypted)
-                if visible:
-                    data = _core_get(block, "data", "")
-                    visible_parts.append(data)
-                else:
-                    pass
-            visible_text = _core_string_join("", visible_parts)
-            out["thought"] = visible_text
-        else:
-            pass
-    else:
-        pass
-    results = _core_get(incoming, "results", None)
-    has_results = _core_is_not_none(results)
-    if has_results:
-        old_results = _core_get(previous, "results", empty)
-        merged_results = []
-        for result in results:
-            index = _core_get(result, "index", 0)
-            updated_result = result
-            for old_result in old_results:
-                old_index = _core_get(old_result, "index", 0)
-                same = _core_eq(index, old_index)
-                if same:
-                    updated_result = ai_merge_replay_metadata(old_result, result)
-                else:
-                    pass
-            merged_results.append(updated_result)
-        out["results"] = merged_results
-    else:
-        pass
-    return out
-
-
-def _openai_tool_spec_impl(fn: Any) -> Any:
-    _core_coverage_mark("_openai_tool_spec_impl")
-    name = _core_get(fn, "name", None)
-    description = _core_get(fn, "description", "")
-    parameters = _core_get(fn, "parameters", None)
-    function = {}
-    function["name"] = name
-    function["description"] = description
-    has_parameters = _core_truthy(parameters)
-    if has_parameters:
-        function["parameters"] = parameters
-    else:
-        pass
-    out = {}
     out["type"] = "function"
     out["function"] = function
     return out
@@ -7743,6 +7739,42 @@ def google_decisions_normalize_chat_response(raw: Any, context: Any) -> Any:
     return response
 
 
+def _openai_tool_spec_impl(fn: Any) -> Any:
+    _core_coverage_mark("_openai_tool_spec_impl")
+    name = _core_get(fn, "name", None)
+    description = _core_get(fn, "description", "")
+    parameters = _core_get(fn, "parameters", None)
+    function = {}
+    function["name"] = name
+    function["description"] = description
+    has_parameters = _core_truthy(parameters)
+    if has_parameters:
+        function["parameters"] = parameters
+    else:
+        pass
+    out = {}
+    out["type"] = "function"
+    out["function"] = function
+    return out
+
+
+def _ai_model_usage_impl(ai_name: str, model: str, usage: Any) -> Any:
+    _core_coverage_mark("_ai_model_usage_impl")
+    has_usage = _core_truthy(usage)
+    missing_usage = _core_not(has_usage)
+    if missing_usage:
+        none = _core_none()
+        return none
+    else:
+        pass
+    tokens = normalize_token_usage(usage)
+    out = {}
+    out["ai"] = ai_name
+    out["model"] = model
+    out["tokens"] = tokens
+    return out
+
+
 def openai_build_embed_request(request: AxEmbedRequest) -> Any:
     _core_coverage_mark("openai_build_embed_request")
     embed_model_snake = _core_get(request, "embed_model", None)
@@ -7761,27 +7793,113 @@ def openai_build_embed_request(request: AxEmbedRequest) -> Any:
     return payload
 
 
-def openai_normalize_chat_response(raw: Any, ai_name: str = "openai", model: str = None) -> AxChatResponse:
-    _core_coverage_mark("openai_normalize_chat_response")
-    response = _openai_normalize_chat_response_impl(raw, ai_name, model, "none", "none")
-    return response
-
-
-def _openai_usage_with_service_tier(raw: Any, usage: Any) -> Any:
-    _core_coverage_mark("_openai_usage_with_service_tier")
-    has_usage = _core_is_not_none(usage)
-    if has_usage:
-        pass
+def ai_merge_replay_metadata(previous: Any, incoming: Any) -> Any:
+    _core_coverage_mark("ai_merge_replay_metadata")
+    out = _core_map_merge(previous, incoming)
+    empty = []
+    fields = []
+    fields.append("images")
+    fields.append("thought_blocks")
+    fields.append("thoughtBlocks")
+    for field in fields:
+        old = _core_get(previous, field, empty)
+        incoming_items = _core_get(incoming, field, empty)
+        merged = []
+        for item in old:
+            merged.append(item)
+        for item in incoming_items:
+            id = _core_get(item, "id", None)
+            has_id = _core_truthy(id)
+            found = False
+            updated = []
+            for existing in merged:
+                old_id = _core_get(existing, "id", None)
+                same = _core_eq(id, old_id)
+                same = _core_and(same, has_id)
+                if same:
+                    replacement = _core_map_merge(existing, item)
+                    is_image = _core_eq(field, "images")
+                    if is_image:
+                        replacement = item
+                    else:
+                        pass
+                    has_summary = _core_map_contains(item, "summary")
+                    encrypted_snake = _core_map_contains(item, "encrypted_content")
+                    encrypted_camel = _core_map_contains(item, "encryptedContent")
+                    is_complete = _core_or(has_summary, encrypted_snake)
+                    is_complete = _core_or(is_complete, encrypted_camel)
+                    is_complete = _core_or(is_complete, is_image)
+                    if is_complete:
+                        pass
+                    else:
+                        old_data = _core_get(existing, "data", "")
+                        new_data = _core_get(item, "data", "")
+                        data = _core_string_format("{}{}", old_data, new_data)
+                        replacement["data"] = data
+                    updated.append(replacement)
+                    found = True
+                else:
+                    updated.append(existing)
+            if found:
+                pass
+            else:
+                is_image = _core_eq(field, "images")
+                has_encrypted_flag = _core_map_contains(item, "encrypted")
+                no_id = _core_not(has_id)
+                legacy_thought = _core_and(has_encrypted_flag, no_id)
+                not_image = _core_not(is_image)
+                legacy_thought = _core_and(legacy_thought, not_image)
+                if legacy_thought:
+                    delta = []
+                    delta.append(item)
+                    _ai_append_thought_deltas_impl(updated, delta)
+                else:
+                    updated.append(item)
+            merged = updated
+        has_items = _core_truthy(merged)
+        if has_items:
+            out[field] = merged
+        else:
+            pass
+    thought = _core_get(out, "thought", None)
+    show_thought = _core_type_is(thought, "string")
+    if show_thought:
+        snake_blocks = _core_get(out, "thought_blocks", empty)
+        display_blocks = _core_get(out, "thoughtBlocks", snake_blocks)
+        has_display_blocks = _core_truthy(display_blocks)
+        if has_display_blocks:
+            visible_parts = []
+            for block in display_blocks:
+                encrypted = _core_get(block, "encrypted", False)
+                visible = _core_not(encrypted)
+                if visible:
+                    data = _core_get(block, "data", "")
+                    visible_parts.append(data)
+                else:
+                    pass
+            visible_text = _core_string_join("", visible_parts)
+            out["thought"] = visible_text
+        else:
+            pass
     else:
-        return usage
-    empty = {}
-    out = _core_map_merge(empty, usage)
-    usage_tier = _core_get(usage, "service_tier", None)
-    raw_tier = _core_get(raw, "service_tier", usage_tier)
-    tier = _core_get(raw, "service_tier_used", raw_tier)
-    has_tier = _core_is_not_none(tier)
-    if has_tier:
-        out["service_tier"] = tier
+        pass
+    results = _core_get(incoming, "results", None)
+    has_results = _core_is_not_none(results)
+    if has_results:
+        old_results = _core_get(previous, "results", empty)
+        merged_results = []
+        for result in results:
+            index = _core_get(result, "index", 0)
+            updated_result = result
+            for old_result in old_results:
+                old_index = _core_get(old_result, "index", 0)
+                same = _core_eq(index, old_index)
+                if same:
+                    updated_result = ai_merge_replay_metadata(old_result, result)
+                else:
+                    pass
+            merged_results.append(updated_result)
+        out["results"] = merged_results
     else:
         pass
     return out
@@ -7919,6 +8037,55 @@ def typesafe_normalize_chat_response(raw: Any, context: Any) -> Any:
     return response
 
 
+def openai_normalize_chat_response(raw: Any, ai_name: str = "openai", model: str = None) -> AxChatResponse:
+    _core_coverage_mark("openai_normalize_chat_response")
+    response = _openai_normalize_chat_response_impl(raw, ai_name, model, "none", "none")
+    return response
+
+
+def _openai_usage_with_service_tier(raw: Any, usage: Any) -> Any:
+    _core_coverage_mark("_openai_usage_with_service_tier")
+    has_usage = _core_is_not_none(usage)
+    if has_usage:
+        pass
+    else:
+        return usage
+    empty = {}
+    out = _core_map_merge(empty, usage)
+    usage_tier = _core_get(usage, "service_tier", None)
+    raw_tier = _core_get(raw, "service_tier", usage_tier)
+    tier = _core_get(raw, "service_tier_used", raw_tier)
+    has_tier = _core_is_not_none(tier)
+    if has_tier:
+        out["service_tier"] = tier
+    else:
+        pass
+    return out
+
+
+def provider_merge_headers(base: Any, override: Any) -> Any:
+    _core_coverage_mark("provider_merge_headers")
+    headers = {}
+    groups = []
+    groups.append(base)
+    groups.append(override)
+    for group in groups:
+        keys = _core_map_keys(group)
+        for key in keys:
+            lower = _core_string_lower(key)
+            existing = _core_map_keys(headers)
+            for name in existing:
+                existing_lower = _core_string_lower(name)
+                same = _core_eq(lower, existing_lower)
+                if same:
+                    _core_map_delete(headers, name)
+                else:
+                    pass
+            value = _core_get(group, key, None)
+            headers[key] = value
+    return headers
+
+
 def _openai_normalize_chat_response_impl(raw: Any, ai_name: str, model: str, reasoning_content_mode: str, reasoning_details_mode: str) -> AxChatResponse:
     _core_coverage_mark("_openai_normalize_chat_response_impl")
     raw_is_object = _core_type_is(raw, "object")
@@ -7961,27 +8128,91 @@ def _openai_normalize_chat_response_impl(raw: Any, ai_name: str, model: str, rea
     return out
 
 
-def provider_merge_headers(base: Any, override: Any) -> Any:
-    _core_coverage_mark("provider_merge_headers")
-    headers = {}
-    groups = []
-    groups.append(base)
-    groups.append(override)
-    for group in groups:
-        keys = _core_map_keys(group)
-        for key in keys:
-            lower = _core_string_lower(key)
-            existing = _core_map_keys(headers)
-            for name in existing:
-                existing_lower = _core_string_lower(name)
-                same = _core_eq(lower, existing_lower)
-                if same:
-                    _core_map_delete(headers, name)
-                else:
-                    pass
-            value = _core_get(group, key, None)
-            headers[key] = value
-    return headers
+def google_decisions_response_context(payload: Any, options: Any, request: Any) -> Any:
+    _core_coverage_mark("google_decisions_response_context")
+    empty = {}
+    context = _core_map_merge(empty, payload)
+    threshold_snake = _core_get(options, "true_threshold", 0.5)
+    threshold = _core_get(options, "trueThreshold", threshold_snake)
+    context["trueThreshold"] = threshold
+    format_snake = _core_get(request, "response_format", None)
+    format = _core_get(request, "responseFormat", format_snake)
+    decision_fields = _core_get(format, "decisionFields", None)
+    context["decisionFields"] = decision_fields
+    return context
+
+
+def _openai_normalize_choice_impl(choice: Any, raw: Any, reasoning_content_mode: str, reasoning_details_mode: str) -> Any:
+    _core_coverage_mark("_openai_normalize_choice_impl")
+    empty_message = {}
+    message = _core_get(choice, "message", empty_message)
+    refusal = _core_get(message, "refusal", None)
+    has_refusal = _core_truthy(refusal)
+    if has_refusal:
+        error = _core_ai_error_refusal(refusal, raw)
+        raise error
+    else:
+        pass
+    index = _core_get(choice, "index", 0)
+    id = _core_string_str(index)
+    content_raw = _core_get(message, "content", None)
+    content = _core_none()
+    has_content = _core_truthy(content_raw)
+    if has_content:
+        content = content_raw
+    else:
+        content = _core_none()
+    empty_calls = []
+    tool_calls = _core_get(message, "tool_calls", empty_calls)
+    function_calls = _openai_normalize_tool_calls_impl(tool_calls)
+    finish_reason_raw = _core_get(choice, "finish_reason", None)
+    finish_reason = _openai_finish_reason_impl(finish_reason_raw)
+    out = {}
+    out["index"] = index
+    out["id"] = id
+    out["content"] = content
+    reasoning_content = _core_get(message, reasoning_content_mode, None)
+    has_reasoning_content = _core_truthy(reasoning_content)
+    is_no_reasoning = _core_eq(reasoning_content_mode, "none")
+    has_reasoning_mode = _core_not(is_no_reasoning)
+    include_reasoning_content = _core_and(has_reasoning_mode, has_reasoning_content)
+    if include_reasoning_content:
+        out["thought"] = reasoning_content
+        thought_blocks = []
+        thought_block = {}
+        thought_block["data"] = reasoning_content
+        thought_block["encrypted"] = False
+        thought_blocks.append(thought_block)
+        out["thought_blocks"] = thought_blocks
+    else:
+        pass
+    is_no_details = _core_eq(reasoning_details_mode, "none")
+    has_details_mode = _core_not(is_no_details)
+    reasoning_details = _core_get(message, reasoning_details_mode, None)
+    has_reasoning_details = _core_truthy(reasoning_details)
+    include_reasoning_details = _core_and(has_details_mode, has_reasoning_details)
+    if include_reasoning_details:
+        detail_blocks = []
+        for detail in reasoning_details:
+            detail_block = {}
+            data = _core_json_stringify(detail)
+            detail_block["data"] = data
+            type = _core_get(detail, "type", "")
+            encrypted = _core_contains(type, "encrypted")
+            detail_block["encrypted"] = encrypted
+            detail_id = _core_get(detail, "id", None)
+            has_detail_id = _core_truthy(detail_id)
+            if has_detail_id:
+                detail_block["signature"] = detail_id
+            else:
+                pass
+            detail_blocks.append(detail_block)
+        out["thought_blocks"] = detail_blocks
+    else:
+        pass
+    out["function_calls"] = function_calls
+    out["finish_reason"] = finish_reason
+    return out
 
 
 def _chat_result_to_completion(result: Any, fallback_index: number) -> Any:
@@ -8065,93 +8296,6 @@ def _chat_result_to_completion(result: Any, fallback_index: number) -> Any:
     return completion
 
 
-def _openai_normalize_choice_impl(choice: Any, raw: Any, reasoning_content_mode: str, reasoning_details_mode: str) -> Any:
-    _core_coverage_mark("_openai_normalize_choice_impl")
-    empty_message = {}
-    message = _core_get(choice, "message", empty_message)
-    refusal = _core_get(message, "refusal", None)
-    has_refusal = _core_truthy(refusal)
-    if has_refusal:
-        error = _core_ai_error_refusal(refusal, raw)
-        raise error
-    else:
-        pass
-    index = _core_get(choice, "index", 0)
-    id = _core_string_str(index)
-    content_raw = _core_get(message, "content", None)
-    content = _core_none()
-    has_content = _core_truthy(content_raw)
-    if has_content:
-        content = content_raw
-    else:
-        content = _core_none()
-    empty_calls = []
-    tool_calls = _core_get(message, "tool_calls", empty_calls)
-    function_calls = _openai_normalize_tool_calls_impl(tool_calls)
-    finish_reason_raw = _core_get(choice, "finish_reason", None)
-    finish_reason = _openai_finish_reason_impl(finish_reason_raw)
-    out = {}
-    out["index"] = index
-    out["id"] = id
-    out["content"] = content
-    reasoning_content = _core_get(message, reasoning_content_mode, None)
-    has_reasoning_content = _core_truthy(reasoning_content)
-    is_no_reasoning = _core_eq(reasoning_content_mode, "none")
-    has_reasoning_mode = _core_not(is_no_reasoning)
-    include_reasoning_content = _core_and(has_reasoning_mode, has_reasoning_content)
-    if include_reasoning_content:
-        out["thought"] = reasoning_content
-        thought_blocks = []
-        thought_block = {}
-        thought_block["data"] = reasoning_content
-        thought_block["encrypted"] = False
-        thought_blocks.append(thought_block)
-        out["thought_blocks"] = thought_blocks
-    else:
-        pass
-    is_no_details = _core_eq(reasoning_details_mode, "none")
-    has_details_mode = _core_not(is_no_details)
-    reasoning_details = _core_get(message, reasoning_details_mode, None)
-    has_reasoning_details = _core_truthy(reasoning_details)
-    include_reasoning_details = _core_and(has_details_mode, has_reasoning_details)
-    if include_reasoning_details:
-        detail_blocks = []
-        for detail in reasoning_details:
-            detail_block = {}
-            data = _core_json_stringify(detail)
-            detail_block["data"] = data
-            type = _core_get(detail, "type", "")
-            encrypted = _core_contains(type, "encrypted")
-            detail_block["encrypted"] = encrypted
-            detail_id = _core_get(detail, "id", None)
-            has_detail_id = _core_truthy(detail_id)
-            if has_detail_id:
-                detail_block["signature"] = detail_id
-            else:
-                pass
-            detail_blocks.append(detail_block)
-        out["thought_blocks"] = detail_blocks
-    else:
-        pass
-    out["function_calls"] = function_calls
-    out["finish_reason"] = finish_reason
-    return out
-
-
-def google_decisions_response_context(payload: Any, options: Any, request: Any) -> Any:
-    _core_coverage_mark("google_decisions_response_context")
-    empty = {}
-    context = _core_map_merge(empty, payload)
-    threshold_snake = _core_get(options, "true_threshold", 0.5)
-    threshold = _core_get(options, "trueThreshold", threshold_snake)
-    context["trueThreshold"] = threshold
-    format_snake = _core_get(request, "response_format", None)
-    format = _core_get(request, "responseFormat", format_snake)
-    decision_fields = _core_get(format, "decisionFields", None)
-    context["decisionFields"] = decision_fields
-    return context
-
-
 def google_decisions_space(unit: Any) -> bool:
     _core_coverage_mark("google_decisions_space")
     spaces = []
@@ -8184,97 +8328,6 @@ def google_decisions_space(unit: Any) -> bool:
     return space
 
 
-def chat_response_to_completion(response: AxChatResponse) -> Any:
-    _core_coverage_mark("chat_response_to_completion")
-    has_routing = _core_map_contains(response, "routing")
-    has_response = _core_map_contains(response, "response")
-    router_envelope = _core_and(has_routing, has_response)
-    if router_envelope:
-        response = _core_get(response, "response", None)
-    else:
-        pass
-    empty_results = []
-    results = _core_get(response, "results", empty_results)
-    completions = []
-    position = 0
-    snake_model_usage = _core_get(response, "model_usage", None)
-    model_usage = _core_get(response, "modelUsage", snake_model_usage)
-    has_model_usage = _core_is_not_none(model_usage)
-    for result in results:
-        completion = _chat_result_to_completion(result, position)
-        if has_model_usage:
-            completion["modelUsage"] = model_usage
-        else:
-            pass
-        completions.append(completion)
-        next_position = _core_add(position, 1)
-        position = next_position
-    empty_completion = {}
-    first = _core_list_get(completions, 0, empty_completion)
-    content = _core_get(first, "content", "")
-    calls = _core_get(first, "function_calls", empty_results)
-    usage = _core_get(model_usage, "tokens", None)
-    thought = _core_get(first, "thought", None)
-    has_thought = _core_is_not_none(thought)
-    thought_blocks = _core_get(first, "thought_blocks", None)
-    has_thought_blocks = _core_is_not_none(thought_blocks)
-    out = {}
-    out["content"] = content
-    out["function_calls"] = calls
-    out["results"] = completions
-    out["usage"] = usage
-    if has_model_usage:
-        out["modelUsage"] = model_usage
-    else:
-        pass
-    trusted = _core_get(first, "decisionContext", None)
-    has_trusted = _core_is_not_none(trusted)
-    if has_trusted:
-        out["decisionContext"] = trusted
-    else:
-        pass
-    if has_thought:
-        out["thought"] = thought
-    else:
-        pass
-    if has_thought_blocks:
-        out["thought_blocks"] = thought_blocks
-    else:
-        pass
-    session_id = _core_get(response, "__session_response_id", None)
-    has_session_id = _core_is_not_none(session_id)
-    if has_session_id:
-        out["remote_id"] = session_id
-    else:
-        pass
-    session_turns = _core_get(response, "__session_turns", None)
-    has_session_turns = _core_is_not_none(session_turns)
-    if has_session_turns:
-        out["session_turns"] = session_turns
-    else:
-        pass
-    images = _core_get(first, "images", None)
-    has_images = _core_is_not_none(images)
-    if has_images:
-        out["images"] = images
-    else:
-        pass
-    phase = _core_get(first, "phase", None)
-    has_phase = _core_is_not_none(phase)
-    if has_phase:
-        out["phase"] = phase
-    else:
-        pass
-    finish = _core_get(first, "finish_reason", None)
-    has_finish = _core_is_not_none(finish)
-    if has_finish:
-        out["finish_reason"] = finish
-    else:
-        pass
-    _ai_merge_citation_metadata(out, first)
-    return out
-
-
 def typesafe_response_context(payload: Any, options: Any, request: Any) -> Any:
     _core_coverage_mark("typesafe_response_context")
     empty = {}
@@ -8287,34 +8340,6 @@ def typesafe_response_context(payload: Any, options: Any, request: Any) -> Any:
     decision_fields = _core_get(format, "decisionFields", None)
     context["decisionFields"] = decision_fields
     return context
-
-
-def _openai_normalize_tool_calls_impl(calls: list[Any]) -> list[Any]:
-    _core_coverage_mark("_openai_normalize_tool_calls_impl")
-    out = []
-    for call in calls:
-        fn = _core_get(call, "function", None)
-        params = _core_get(fn, "arguments", None)
-        params_is_string = _core_type_is(params, "string")
-        if params_is_string:
-            try:
-                parsed_params = _core_json_parse(params)
-                params = parsed_params
-            except Exception as parse_error:
-                pass
-        else:
-            pass
-        id = _core_get(call, "id", None)
-        name = _core_get(fn, "name", None)
-        function = {}
-        function["name"] = name
-        function["params"] = params
-        normalized = {}
-        normalized["id"] = id
-        normalized["type"] = "function"
-        normalized["function"] = function
-        out.append(normalized)
-    return out
 
 
 def google_decisions_media(kind: str, mime: Any, data: Any, uri: bool, resolution: Any) -> Any:
@@ -8379,32 +8404,32 @@ def provider_validate_chat_request(profile: str, request: Any, options: Any) -> 
     return None
 
 
-def _openai_finish_reason_impl(value: Any) -> Any:
-    _core_coverage_mark("_openai_finish_reason_impl")
-    is_stop = _core_eq(value, "stop")
-    if is_stop:
-        return "stop"
-    else:
-        pass
-    is_length = _core_eq(value, "length")
-    if is_length:
-        return "length"
-    else:
-        pass
-    is_content_filter = _core_eq(value, "content_filter")
-    if is_content_filter:
-        return "error"
-    else:
-        pass
-    is_tool_calls = _core_eq(value, "tool_calls")
-    is_function_call = _core_eq(value, "function_call")
-    is_call = _core_or(is_tool_calls, is_function_call)
-    if is_call:
-        return "function_call"
-    else:
-        pass
-    none = _core_none()
-    return none
+def _openai_normalize_tool_calls_impl(calls: list[Any]) -> list[Any]:
+    _core_coverage_mark("_openai_normalize_tool_calls_impl")
+    out = []
+    for call in calls:
+        fn = _core_get(call, "function", None)
+        params = _core_get(fn, "arguments", None)
+        params_is_string = _core_type_is(params, "string")
+        if params_is_string:
+            try:
+                parsed_params = _core_json_parse(params)
+                params = parsed_params
+            except Exception as parse_error:
+                pass
+        else:
+            pass
+        id = _core_get(call, "id", None)
+        name = _core_get(fn, "name", None)
+        function = {}
+        function["name"] = name
+        function["params"] = params
+        normalized = {}
+        normalized["id"] = id
+        normalized["type"] = "function"
+        normalized["function"] = function
+        out.append(normalized)
+    return out
 
 
 def google_decisions_prompt(request: Any) -> Any:
@@ -8543,34 +8568,123 @@ def google_decisions_prompt(request: Any) -> Any:
     return input
 
 
-def ai_context_cache_rejection(status: number, body_json: Any) -> bool:
-    _core_coverage_mark("ai_context_cache_rejection")
-    status_400_min = _core_gte(status, 400)
-    status_400_max = _core_lte(status, 400)
-    is_400 = _core_and(status_400_min, status_400_max)
-    status_404_min = _core_gte(status, 404)
-    status_404_max = _core_lte(status, 404)
-    is_404 = _core_and(status_404_min, status_404_max)
-    valid_status = _core_or(is_400, is_404)
-    body_text = _core_json_stringify(body_json)
-    body_lower = _core_string_lower(body_text)
-    names_compact = _core_contains(body_lower, "cachedcontent")
-    names_spaced = _core_contains(body_lower, "cached content")
-    names_resource = _core_contains(body_lower, "cachedcontents/")
-    names_left = _core_or(names_compact, names_spaced)
-    names_cache = _core_or(names_left, names_resource)
-    has_cache = _core_contains(body_lower, "cache")
-    expired = _core_contains(body_lower, "expired")
-    not_found = _core_contains(body_lower, "not found")
-    missing = _core_contains(body_lower, "does not exist")
-    invalid = _core_contains(body_lower, "invalid")
-    invalid_left = _core_or(expired, not_found)
-    invalid_right = _core_or(missing, invalid)
-    invalid_reason = _core_or(invalid_left, invalid_right)
-    invalid_cache = _core_and(has_cache, invalid_reason)
-    cache_rejection = _core_or(names_cache, invalid_cache)
-    out = _core_and(valid_status, cache_rejection)
+def chat_response_to_completion(response: AxChatResponse) -> Any:
+    _core_coverage_mark("chat_response_to_completion")
+    has_routing = _core_map_contains(response, "routing")
+    has_response = _core_map_contains(response, "response")
+    router_envelope = _core_and(has_routing, has_response)
+    if router_envelope:
+        response = _core_get(response, "response", None)
+    else:
+        pass
+    empty_results = []
+    results = _core_get(response, "results", empty_results)
+    completions = []
+    position = 0
+    snake_model_usage = _core_get(response, "model_usage", None)
+    model_usage = _core_get(response, "modelUsage", snake_model_usage)
+    has_model_usage = _core_is_not_none(model_usage)
+    for result in results:
+        completion = _chat_result_to_completion(result, position)
+        if has_model_usage:
+            completion["modelUsage"] = model_usage
+        else:
+            pass
+        completions.append(completion)
+        next_position = _core_add(position, 1)
+        position = next_position
+    empty_completion = {}
+    first = _core_list_get(completions, 0, empty_completion)
+    content = _core_get(first, "content", "")
+    calls = _core_get(first, "function_calls", empty_results)
+    usage = _core_get(model_usage, "tokens", None)
+    thought = _core_get(first, "thought", None)
+    has_thought = _core_is_not_none(thought)
+    thought_blocks = _core_get(first, "thought_blocks", None)
+    has_thought_blocks = _core_is_not_none(thought_blocks)
+    out = {}
+    out["content"] = content
+    out["function_calls"] = calls
+    out["results"] = completions
+    out["usage"] = usage
+    if has_model_usage:
+        out["modelUsage"] = model_usage
+    else:
+        pass
+    trusted = _core_get(first, "decisionContext", None)
+    has_trusted = _core_is_not_none(trusted)
+    if has_trusted:
+        out["decisionContext"] = trusted
+    else:
+        pass
+    if has_thought:
+        out["thought"] = thought
+    else:
+        pass
+    if has_thought_blocks:
+        out["thought_blocks"] = thought_blocks
+    else:
+        pass
+    session_id = _core_get(response, "__session_response_id", None)
+    has_session_id = _core_is_not_none(session_id)
+    if has_session_id:
+        out["remote_id"] = session_id
+    else:
+        pass
+    session_turns = _core_get(response, "__session_turns", None)
+    has_session_turns = _core_is_not_none(session_turns)
+    if has_session_turns:
+        out["session_turns"] = session_turns
+    else:
+        pass
+    images = _core_get(first, "images", None)
+    has_images = _core_is_not_none(images)
+    if has_images:
+        out["images"] = images
+    else:
+        pass
+    phase = _core_get(first, "phase", None)
+    has_phase = _core_is_not_none(phase)
+    if has_phase:
+        out["phase"] = phase
+    else:
+        pass
+    finish = _core_get(first, "finish_reason", None)
+    has_finish = _core_is_not_none(finish)
+    if has_finish:
+        out["finish_reason"] = finish
+    else:
+        pass
+    _ai_merge_citation_metadata(out, first)
     return out
+
+
+def _openai_finish_reason_impl(value: Any) -> Any:
+    _core_coverage_mark("_openai_finish_reason_impl")
+    is_stop = _core_eq(value, "stop")
+    if is_stop:
+        return "stop"
+    else:
+        pass
+    is_length = _core_eq(value, "length")
+    if is_length:
+        return "length"
+    else:
+        pass
+    is_content_filter = _core_eq(value, "content_filter")
+    if is_content_filter:
+        return "error"
+    else:
+        pass
+    is_tool_calls = _core_eq(value, "tool_calls")
+    is_function_call = _core_eq(value, "function_call")
+    is_call = _core_or(is_tool_calls, is_function_call)
+    if is_call:
+        return "function_call"
+    else:
+        pass
+    none = _core_none()
+    return none
 
 
 def openai_normalize_embed_response(raw: Any, ai_name: str = "openai", model: str = None) -> AxEmbedResponse:
@@ -8598,20 +8712,6 @@ def openai_normalize_stream_delta(raw: Any, state: Any, ai_name: str = "openai",
     _core_coverage_mark("openai_normalize_stream_delta")
     response = _openai_normalize_stream_delta_impl(raw, state, ai_name, model, "none", "none")
     return response
-
-
-def ai_context_cache_expiry(provider_expire_time: Any, now: number) -> number:
-    _core_coverage_mark("ai_context_cache_expiry")
-    is_number = _core_type_is(provider_expire_time, "number")
-    if is_number:
-        future = _core_gt(provider_expire_time, now)
-        if future:
-            return provider_expire_time
-        else:
-            pass
-    else:
-        pass
-    return 0
 
 
 def _openai_normalize_stream_delta_impl(raw: Any, state: Any, ai_name: str, model: str, reasoning_content_mode: str, reasoning_details_mode: str) -> AxChatResponse:
@@ -8664,53 +8764,48 @@ def _openai_normalize_stream_delta_impl(raw: Any, state: Any, ai_name: str, mode
     return out
 
 
-def ai_context_cache_plan(configured: bool, supported: bool, explicit_name: str, existing: Any, now: number, refresh_window_ms: number, create_eligible: bool) -> Any:
-    _core_coverage_mark("ai_context_cache_plan")
-    out = {}
-    out["action"] = "none"
-    out["managed"] = False
-    enabled = _core_and(configured, supported)
-    disabled = _core_not(enabled)
-    if disabled:
-        return out
-    else:
-        pass
-    explicit_length = _core_len(explicit_name)
-    has_explicit = _core_gt(explicit_length, 0)
-    if has_explicit:
-        out["action"] = "use"
-        out["cacheName"] = explicit_name
-        return out
-    else:
-        pass
-    existing_object = _core_type_is(existing, "object")
-    if existing_object:
-        cache_name = _core_get(existing, "cacheName", "")
-        expires_at = _core_get(existing, "expiresAt", 0)
-        cache_name_length = _core_len(cache_name)
-        has_name = _core_gt(cache_name_length, 0)
-        future = _core_gt(expires_at, now)
-        valid = _core_and(has_name, future)
-        if valid:
-            refresh_at = _core_add(now, refresh_window_ms)
-            needs_refresh = _core_lt(expires_at, refresh_at)
-            out["managed"] = True
-            out["cacheName"] = cache_name
-            if needs_refresh:
-                out["action"] = "refresh"
-            else:
-                out["action"] = "use"
-            return out
+def ai_context_cache_rejection(status: number, body_json: Any) -> bool:
+    _core_coverage_mark("ai_context_cache_rejection")
+    status_400_min = _core_gte(status, 400)
+    status_400_max = _core_lte(status, 400)
+    is_400 = _core_and(status_400_min, status_400_max)
+    status_404_min = _core_gte(status, 404)
+    status_404_max = _core_lte(status, 404)
+    is_404 = _core_and(status_404_min, status_404_max)
+    valid_status = _core_or(is_400, is_404)
+    body_text = _core_json_stringify(body_json)
+    body_lower = _core_string_lower(body_text)
+    names_compact = _core_contains(body_lower, "cachedcontent")
+    names_spaced = _core_contains(body_lower, "cached content")
+    names_resource = _core_contains(body_lower, "cachedcontents/")
+    names_left = _core_or(names_compact, names_spaced)
+    names_cache = _core_or(names_left, names_resource)
+    has_cache = _core_contains(body_lower, "cache")
+    expired = _core_contains(body_lower, "expired")
+    not_found = _core_contains(body_lower, "not found")
+    missing = _core_contains(body_lower, "does not exist")
+    invalid = _core_contains(body_lower, "invalid")
+    invalid_left = _core_or(expired, not_found)
+    invalid_right = _core_or(missing, invalid)
+    invalid_reason = _core_or(invalid_left, invalid_right)
+    invalid_cache = _core_and(has_cache, invalid_reason)
+    cache_rejection = _core_or(names_cache, invalid_cache)
+    out = _core_and(valid_status, cache_rejection)
+    return out
+
+
+def ai_context_cache_expiry(provider_expire_time: Any, now: number) -> number:
+    _core_coverage_mark("ai_context_cache_expiry")
+    is_number = _core_type_is(provider_expire_time, "number")
+    if is_number:
+        future = _core_gt(provider_expire_time, now)
+        if future:
+            return provider_expire_time
         else:
             pass
     else:
         pass
-    if create_eligible:
-        out["action"] = "create"
-        out["managed"] = True
-    else:
-        pass
-    return out
+    return 0
 
 
 def _openai_stream_choice_impl(choice: Any, index_ids: Any, reasoning_content_mode: str, reasoning_details_mode: str) -> Any:
@@ -8794,6 +8889,55 @@ def _openai_stream_choice_impl(choice: Any, index_ids: Any, reasoning_content_mo
         pass
     out["function_calls"] = calls
     out["finish_reason"] = finish_reason
+    return out
+
+
+def ai_context_cache_plan(configured: bool, supported: bool, explicit_name: str, existing: Any, now: number, refresh_window_ms: number, create_eligible: bool) -> Any:
+    _core_coverage_mark("ai_context_cache_plan")
+    out = {}
+    out["action"] = "none"
+    out["managed"] = False
+    enabled = _core_and(configured, supported)
+    disabled = _core_not(enabled)
+    if disabled:
+        return out
+    else:
+        pass
+    explicit_length = _core_len(explicit_name)
+    has_explicit = _core_gt(explicit_length, 0)
+    if has_explicit:
+        out["action"] = "use"
+        out["cacheName"] = explicit_name
+        return out
+    else:
+        pass
+    existing_object = _core_type_is(existing, "object")
+    if existing_object:
+        cache_name = _core_get(existing, "cacheName", "")
+        expires_at = _core_get(existing, "expiresAt", 0)
+        cache_name_length = _core_len(cache_name)
+        has_name = _core_gt(cache_name_length, 0)
+        future = _core_gt(expires_at, now)
+        valid = _core_and(has_name, future)
+        if valid:
+            refresh_at = _core_add(now, refresh_window_ms)
+            needs_refresh = _core_lt(expires_at, refresh_at)
+            out["managed"] = True
+            out["cacheName"] = cache_name
+            if needs_refresh:
+                out["action"] = "refresh"
+            else:
+                out["action"] = "use"
+            return out
+        else:
+            pass
+    else:
+        pass
+    if create_eligible:
+        out["action"] = "create"
+        out["managed"] = True
+    else:
+        pass
     return out
 
 
@@ -8939,6 +9083,20 @@ def openai_normalize_error(status: int, body: Any, request: Any = None, options:
     return error
 
 
+def provider_normalize_profile(profile: str) -> str:
+    _core_coverage_mark("provider_normalize_profile")
+    normalized = _core_string_lower(profile)
+    aliases = _core_json_parse("{\"openai\":\"openai\",\"openai-compatible\":\"openai-compatible\",\"openai_compatible\":\"openai-compatible\",\"compatible\":\"openai-compatible\",\"openai-responses\":\"openai-responses\",\"openai_responses\":\"openai-responses\",\"responses\":\"openai-responses\",\"anthropic\":\"anthropic\",\"claude\":\"anthropic\",\"google-gemini\":\"google-gemini\",\"google_gemini\":\"google-gemini\",\"gemini\":\"google-gemini\",\"webllm\":\"webllm\",\"azure-openai\":\"azure-openai\",\"azure_openai\":\"azure-openai\",\"azure\":\"azure-openai\",\"deepseek\":\"deepseek\",\"deepseek-responses\":\"deepseek-responses\",\"deepseek_responses\":\"deepseek-responses\",\"meta\":\"meta\",\"meta-responses\":\"meta\",\"meta_responses\":\"meta\",\"meta-chat\":\"meta-chat\",\"meta_chat\":\"meta-chat\",\"meta-messages\":\"meta-messages\",\"meta_messages\":\"meta-messages\",\"mistral\":\"mistral\",\"cohere\":\"cohere\",\"grok\":\"grok\",\"xai\":\"grok\",\"x-grok\":\"grok\",\"x_grok\":\"grok\",\"reka\":\"reka\",\"together\":\"together\",\"together-ai\":\"together\",\"together_ai\":\"together\",\"openrouter\":\"openrouter\",\"orcarouter\":\"orcarouter\",\"fireworks\":\"fireworks\",\"fireworks-ai\":\"fireworks\",\"huggingface-router\":\"huggingface-router\",\"huggingface\":\"huggingface-router\",\"hf-router\":\"huggingface-router\",\"amazon-bedrock\":\"amazon-bedrock\",\"bedrock\":\"amazon-bedrock\",\"azure-foundry\":\"azure-foundry\",\"azure-ai-foundry\":\"azure-foundry\",\"microsoft-foundry\":\"azure-foundry\",\"vertex-ai\":\"vertex-ai\",\"vertex-openai\":\"vertex-ai\",\"databricks\":\"databricks\",\"baseten\":\"baseten\",\"groq\":\"groq\",\"cerebras\":\"cerebras\",\"deepinfra\":\"deepinfra\",\"sambanova\":\"sambanova\",\"sambanova-cloud\":\"sambanova\",\"nebius\":\"nebius\",\"novita\":\"novita\",\"novita-ai\":\"novita\",\"hyperbolic\":\"hyperbolic\",\"siliconflow\":\"siliconflow\",\"friendli\":\"friendli\",\"friendli-ai\":\"friendli\",\"cloudflare-workers-ai\":\"cloudflare-workers-ai\",\"workers-ai\":\"cloudflare-workers-ai\",\"featherless\":\"featherless\",\"featherless-ai\":\"featherless\",\"nscale\":\"nscale\",\"ovhcloud\":\"ovhcloud\",\"ovh\":\"ovhcloud\",\"scaleway\":\"scaleway\",\"nvidia-nim\":\"nvidia-nim\",\"nim\":\"nvidia-nim\",\"runpod-vllm\":\"runpod-vllm\",\"runpod\":\"runpod-vllm\",\"sagemaker-vllm\":\"sagemaker-vllm\",\"sagemaker\":\"sagemaker-vllm\",\"vllm\":\"vllm\",\"ollama\":\"ollama\",\"lm-studio\":\"lm-studio\",\"lmstudio\":\"lm-studio\",\"llama-cpp\":\"llama-cpp\",\"llama.cpp\":\"llama-cpp\",\"localai\":\"localai\",\"local-ai\":\"localai\",\"baseten-engine\":\"baseten-engine\",\"truss\":\"baseten-engine\",\"typesafe\":\"typesafe\",\"openai-decisions\":\"openai-decisions\",\"google-gemini-decisions\":\"google-gemini-decisions\"}\n")
+    provider_id = _core_get(aliases, normalized, "")
+    return provider_id
+
+
+def provider_profile_registry() -> Any:
+    _core_coverage_mark("provider_profile_registry")
+    registry = _core_json_parse("{\"registryVersion\":\"provider-profiles-v3\",\"supportedProfileIds\":[\"openai\",\"openai-compatible\",\"openai-responses\",\"anthropic\",\"google-gemini\",\"webllm\",\"azure-openai\",\"deepseek\",\"deepseek-responses\",\"meta\",\"meta-chat\",\"meta-messages\",\"mistral\",\"cohere\",\"grok\",\"reka\",\"together\",\"openrouter\",\"orcarouter\",\"fireworks\",\"huggingface-router\",\"amazon-bedrock\",\"azure-foundry\",\"vertex-ai\",\"databricks\",\"baseten\",\"groq\",\"cerebras\",\"deepinfra\",\"sambanova\",\"nebius\",\"novita\",\"hyperbolic\",\"siliconflow\",\"friendli\",\"cloudflare-workers-ai\",\"featherless\",\"nscale\",\"ovhcloud\",\"scaleway\",\"nvidia-nim\",\"runpod-vllm\",\"sagemaker-vllm\",\"vllm\",\"ollama\",\"lm-studio\",\"llama-cpp\",\"localai\",\"baseten-engine\",\"typesafe\",\"openai-decisions\",\"google-gemini-decisions\"],\"profiles\":{\"openai\":{\"id\":\"openai\",\"aliases\":[\"openai\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"openai-compatible\":{\"id\":\"openai-compatible\",\"aliases\":[\"openai-compatible\",\"openai_compatible\",\"compatible\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"openai-responses\":{\"id\":\"openai-responses\",\"aliases\":[\"openai-responses\",\"openai_responses\",\"responses\"],\"transport\":\"openai-responses\",\"generatedClient\":\"OpenAIResponsesClient\",\"catalogStatus\":\"descriptor-covered\"},\"anthropic\":{\"id\":\"anthropic\",\"aliases\":[\"anthropic\",\"claude\"],\"transport\":\"anthropic-messages\",\"generatedClient\":\"AnthropicClient\",\"catalogStatus\":\"descriptor-covered\"},\"google-gemini\":{\"id\":\"google-gemini\",\"aliases\":[\"google-gemini\",\"google_gemini\",\"gemini\"],\"transport\":\"gemini-generate-content\",\"generatedClient\":\"GoogleGeminiClient\",\"catalogStatus\":\"descriptor-covered\"},\"webllm\":{\"id\":\"webllm\",\"aliases\":[\"webllm\"],\"transport\":\"webllm\",\"generatedClient\":null,\"catalogStatus\":\"typescript-only\"},\"azure-openai\":{\"id\":\"azure-openai\",\"aliases\":[\"azure-openai\",\"azure_openai\",\"azure\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"deepseek\":{\"id\":\"deepseek\",\"aliases\":[\"deepseek\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"deepseek-responses\":{\"id\":\"deepseek-responses\",\"aliases\":[\"deepseek-responses\",\"deepseek_responses\"],\"transport\":\"openai-responses\",\"generatedClient\":\"OpenAIResponsesClient\",\"catalogStatus\":\"descriptor-covered\"},\"meta\":{\"id\":\"meta\",\"aliases\":[\"meta\",\"meta-responses\",\"meta_responses\"],\"transport\":\"openai-responses\",\"generatedClient\":\"OpenAIResponsesClient\",\"catalogStatus\":\"descriptor-covered\"},\"meta-chat\":{\"id\":\"meta-chat\",\"aliases\":[\"meta-chat\",\"meta_chat\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"meta-messages\":{\"id\":\"meta-messages\",\"aliases\":[\"meta-messages\",\"meta_messages\"],\"transport\":\"anthropic-messages\",\"generatedClient\":\"AnthropicClient\",\"catalogStatus\":\"descriptor-covered\"},\"mistral\":{\"id\":\"mistral\",\"aliases\":[\"mistral\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"cohere\":{\"id\":\"cohere\",\"aliases\":[\"cohere\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"grok\":{\"id\":\"grok\",\"aliases\":[\"grok\",\"xai\",\"x-grok\",\"x_grok\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"reka\":{\"id\":\"reka\",\"aliases\":[\"reka\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"together\":{\"id\":\"together\",\"aliases\":[\"together\",\"together-ai\",\"together_ai\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"openrouter\":{\"id\":\"openrouter\",\"aliases\":[\"openrouter\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"orcarouter\":{\"id\":\"orcarouter\",\"aliases\":[\"orcarouter\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"fireworks\":{\"id\":\"fireworks\",\"aliases\":[\"fireworks\",\"fireworks-ai\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"huggingface-router\":{\"id\":\"huggingface-router\",\"aliases\":[\"huggingface-router\",\"huggingface\",\"hf-router\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"amazon-bedrock\":{\"id\":\"amazon-bedrock\",\"aliases\":[\"amazon-bedrock\",\"bedrock\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"azure-foundry\":{\"id\":\"azure-foundry\",\"aliases\":[\"azure-foundry\",\"azure-ai-foundry\",\"microsoft-foundry\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"vertex-ai\":{\"id\":\"vertex-ai\",\"aliases\":[\"vertex-ai\",\"vertex-openai\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"databricks\":{\"id\":\"databricks\",\"aliases\":[\"databricks\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"baseten\":{\"id\":\"baseten\",\"aliases\":[\"baseten\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"groq\":{\"id\":\"groq\",\"aliases\":[\"groq\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"cerebras\":{\"id\":\"cerebras\",\"aliases\":[\"cerebras\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"deepinfra\":{\"id\":\"deepinfra\",\"aliases\":[\"deepinfra\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"sambanova\":{\"id\":\"sambanova\",\"aliases\":[\"sambanova\",\"sambanova-cloud\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"nebius\":{\"id\":\"nebius\",\"aliases\":[\"nebius\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"novita\":{\"id\":\"novita\",\"aliases\":[\"novita\",\"novita-ai\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"hyperbolic\":{\"id\":\"hyperbolic\",\"aliases\":[\"hyperbolic\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"siliconflow\":{\"id\":\"siliconflow\",\"aliases\":[\"siliconflow\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"friendli\":{\"id\":\"friendli\",\"aliases\":[\"friendli\",\"friendli-ai\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"cloudflare-workers-ai\":{\"id\":\"cloudflare-workers-ai\",\"aliases\":[\"cloudflare-workers-ai\",\"workers-ai\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"featherless\":{\"id\":\"featherless\",\"aliases\":[\"featherless\",\"featherless-ai\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"nscale\":{\"id\":\"nscale\",\"aliases\":[\"nscale\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"ovhcloud\":{\"id\":\"ovhcloud\",\"aliases\":[\"ovhcloud\",\"ovh\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"scaleway\":{\"id\":\"scaleway\",\"aliases\":[\"scaleway\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"nvidia-nim\":{\"id\":\"nvidia-nim\",\"aliases\":[\"nvidia-nim\",\"nim\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"runpod-vllm\":{\"id\":\"runpod-vllm\",\"aliases\":[\"runpod-vllm\",\"runpod\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"sagemaker-vllm\":{\"id\":\"sagemaker-vllm\",\"aliases\":[\"sagemaker-vllm\",\"sagemaker\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"vllm\":{\"id\":\"vllm\",\"aliases\":[\"vllm\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"ollama\":{\"id\":\"ollama\",\"aliases\":[\"ollama\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"lm-studio\":{\"id\":\"lm-studio\",\"aliases\":[\"lm-studio\",\"lmstudio\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"llama-cpp\":{\"id\":\"llama-cpp\",\"aliases\":[\"llama-cpp\",\"llama.cpp\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"localai\":{\"id\":\"localai\",\"aliases\":[\"localai\",\"local-ai\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"baseten-engine\":{\"id\":\"baseten-engine\",\"aliases\":[\"baseten-engine\",\"truss\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"typesafe\":{\"id\":\"typesafe\",\"aliases\":[\"typesafe\"],\"transport\":\"typesafe-system-one\",\"generatedClient\":\"AxAITypesafeClient\",\"catalogStatus\":\"descriptor-covered\"},\"openai-decisions\":{\"id\":\"openai-decisions\",\"aliases\":[\"openai-decisions\"],\"transport\":\"openai-decisions\",\"generatedClient\":\"AxAIOpenAIDecisionsClient\",\"catalogStatus\":\"descriptor-covered\"},\"google-gemini-decisions\":{\"id\":\"google-gemini-decisions\",\"aliases\":[\"google-gemini-decisions\"],\"transport\":\"google-gemini-decisions\",\"generatedClient\":\"AxAIGoogleGeminiDecisionsClient\",\"catalogStatus\":\"descriptor-covered\"}},\"deferredCatalogProviderIds\":[]}\n")
+    return registry
+
+
 def fold_chat_response_stream(events: list[Any]) -> Any:
     _core_coverage_mark("fold_chat_response_stream")
     results = []
@@ -8993,20 +9151,6 @@ def fold_chat_response_stream(events: list[Any]) -> Any:
     return response
 
 
-def provider_normalize_profile(profile: str) -> str:
-    _core_coverage_mark("provider_normalize_profile")
-    normalized = _core_string_lower(profile)
-    aliases = _core_json_parse("{\"openai\":\"openai\",\"openai-compatible\":\"openai-compatible\",\"openai_compatible\":\"openai-compatible\",\"compatible\":\"openai-compatible\",\"openai-responses\":\"openai-responses\",\"openai_responses\":\"openai-responses\",\"responses\":\"openai-responses\",\"anthropic\":\"anthropic\",\"claude\":\"anthropic\",\"google-gemini\":\"google-gemini\",\"google_gemini\":\"google-gemini\",\"gemini\":\"google-gemini\",\"webllm\":\"webllm\",\"azure-openai\":\"azure-openai\",\"azure_openai\":\"azure-openai\",\"azure\":\"azure-openai\",\"deepseek\":\"deepseek\",\"deepseek-responses\":\"deepseek-responses\",\"deepseek_responses\":\"deepseek-responses\",\"meta\":\"meta\",\"meta-responses\":\"meta\",\"meta_responses\":\"meta\",\"meta-chat\":\"meta-chat\",\"meta_chat\":\"meta-chat\",\"meta-messages\":\"meta-messages\",\"meta_messages\":\"meta-messages\",\"mistral\":\"mistral\",\"cohere\":\"cohere\",\"grok\":\"grok\",\"xai\":\"grok\",\"x-grok\":\"grok\",\"x_grok\":\"grok\",\"reka\":\"reka\",\"together\":\"together\",\"together-ai\":\"together\",\"together_ai\":\"together\",\"openrouter\":\"openrouter\",\"orcarouter\":\"orcarouter\",\"fireworks\":\"fireworks\",\"fireworks-ai\":\"fireworks\",\"huggingface-router\":\"huggingface-router\",\"huggingface\":\"huggingface-router\",\"hf-router\":\"huggingface-router\",\"amazon-bedrock\":\"amazon-bedrock\",\"bedrock\":\"amazon-bedrock\",\"azure-foundry\":\"azure-foundry\",\"azure-ai-foundry\":\"azure-foundry\",\"microsoft-foundry\":\"azure-foundry\",\"vertex-ai\":\"vertex-ai\",\"vertex-openai\":\"vertex-ai\",\"databricks\":\"databricks\",\"baseten\":\"baseten\",\"groq\":\"groq\",\"cerebras\":\"cerebras\",\"deepinfra\":\"deepinfra\",\"sambanova\":\"sambanova\",\"sambanova-cloud\":\"sambanova\",\"nebius\":\"nebius\",\"novita\":\"novita\",\"novita-ai\":\"novita\",\"hyperbolic\":\"hyperbolic\",\"siliconflow\":\"siliconflow\",\"friendli\":\"friendli\",\"friendli-ai\":\"friendli\",\"cloudflare-workers-ai\":\"cloudflare-workers-ai\",\"workers-ai\":\"cloudflare-workers-ai\",\"featherless\":\"featherless\",\"featherless-ai\":\"featherless\",\"nscale\":\"nscale\",\"ovhcloud\":\"ovhcloud\",\"ovh\":\"ovhcloud\",\"scaleway\":\"scaleway\",\"nvidia-nim\":\"nvidia-nim\",\"nim\":\"nvidia-nim\",\"runpod-vllm\":\"runpod-vllm\",\"runpod\":\"runpod-vllm\",\"sagemaker-vllm\":\"sagemaker-vllm\",\"sagemaker\":\"sagemaker-vllm\",\"vllm\":\"vllm\",\"ollama\":\"ollama\",\"lm-studio\":\"lm-studio\",\"lmstudio\":\"lm-studio\",\"llama-cpp\":\"llama-cpp\",\"llama.cpp\":\"llama-cpp\",\"localai\":\"localai\",\"local-ai\":\"localai\",\"baseten-engine\":\"baseten-engine\",\"truss\":\"baseten-engine\",\"typesafe\":\"typesafe\",\"openai-decisions\":\"openai-decisions\",\"google-gemini-decisions\":\"google-gemini-decisions\"}\n")
-    provider_id = _core_get(aliases, normalized, "")
-    return provider_id
-
-
-def provider_profile_registry() -> Any:
-    _core_coverage_mark("provider_profile_registry")
-    registry = _core_json_parse("{\"registryVersion\":\"provider-profiles-v3\",\"supportedProfileIds\":[\"openai\",\"openai-compatible\",\"openai-responses\",\"anthropic\",\"google-gemini\",\"webllm\",\"azure-openai\",\"deepseek\",\"deepseek-responses\",\"meta\",\"meta-chat\",\"meta-messages\",\"mistral\",\"cohere\",\"grok\",\"reka\",\"together\",\"openrouter\",\"orcarouter\",\"fireworks\",\"huggingface-router\",\"amazon-bedrock\",\"azure-foundry\",\"vertex-ai\",\"databricks\",\"baseten\",\"groq\",\"cerebras\",\"deepinfra\",\"sambanova\",\"nebius\",\"novita\",\"hyperbolic\",\"siliconflow\",\"friendli\",\"cloudflare-workers-ai\",\"featherless\",\"nscale\",\"ovhcloud\",\"scaleway\",\"nvidia-nim\",\"runpod-vllm\",\"sagemaker-vllm\",\"vllm\",\"ollama\",\"lm-studio\",\"llama-cpp\",\"localai\",\"baseten-engine\",\"typesafe\",\"openai-decisions\",\"google-gemini-decisions\"],\"profiles\":{\"openai\":{\"id\":\"openai\",\"aliases\":[\"openai\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"openai-compatible\":{\"id\":\"openai-compatible\",\"aliases\":[\"openai-compatible\",\"openai_compatible\",\"compatible\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"openai-responses\":{\"id\":\"openai-responses\",\"aliases\":[\"openai-responses\",\"openai_responses\",\"responses\"],\"transport\":\"openai-responses\",\"generatedClient\":\"OpenAIResponsesClient\",\"catalogStatus\":\"descriptor-covered\"},\"anthropic\":{\"id\":\"anthropic\",\"aliases\":[\"anthropic\",\"claude\"],\"transport\":\"anthropic-messages\",\"generatedClient\":\"AnthropicClient\",\"catalogStatus\":\"descriptor-covered\"},\"google-gemini\":{\"id\":\"google-gemini\",\"aliases\":[\"google-gemini\",\"google_gemini\",\"gemini\"],\"transport\":\"gemini-generate-content\",\"generatedClient\":\"GoogleGeminiClient\",\"catalogStatus\":\"descriptor-covered\"},\"webllm\":{\"id\":\"webllm\",\"aliases\":[\"webllm\"],\"transport\":\"webllm\",\"generatedClient\":null,\"catalogStatus\":\"typescript-only\"},\"azure-openai\":{\"id\":\"azure-openai\",\"aliases\":[\"azure-openai\",\"azure_openai\",\"azure\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"deepseek\":{\"id\":\"deepseek\",\"aliases\":[\"deepseek\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"deepseek-responses\":{\"id\":\"deepseek-responses\",\"aliases\":[\"deepseek-responses\",\"deepseek_responses\"],\"transport\":\"openai-responses\",\"generatedClient\":\"OpenAIResponsesClient\",\"catalogStatus\":\"descriptor-covered\"},\"meta\":{\"id\":\"meta\",\"aliases\":[\"meta\",\"meta-responses\",\"meta_responses\"],\"transport\":\"openai-responses\",\"generatedClient\":\"OpenAIResponsesClient\",\"catalogStatus\":\"descriptor-covered\"},\"meta-chat\":{\"id\":\"meta-chat\",\"aliases\":[\"meta-chat\",\"meta_chat\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"meta-messages\":{\"id\":\"meta-messages\",\"aliases\":[\"meta-messages\",\"meta_messages\"],\"transport\":\"anthropic-messages\",\"generatedClient\":\"AnthropicClient\",\"catalogStatus\":\"descriptor-covered\"},\"mistral\":{\"id\":\"mistral\",\"aliases\":[\"mistral\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"cohere\":{\"id\":\"cohere\",\"aliases\":[\"cohere\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"grok\":{\"id\":\"grok\",\"aliases\":[\"grok\",\"xai\",\"x-grok\",\"x_grok\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"reka\":{\"id\":\"reka\",\"aliases\":[\"reka\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"together\":{\"id\":\"together\",\"aliases\":[\"together\",\"together-ai\",\"together_ai\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"openrouter\":{\"id\":\"openrouter\",\"aliases\":[\"openrouter\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"orcarouter\":{\"id\":\"orcarouter\",\"aliases\":[\"orcarouter\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"fireworks\":{\"id\":\"fireworks\",\"aliases\":[\"fireworks\",\"fireworks-ai\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"huggingface-router\":{\"id\":\"huggingface-router\",\"aliases\":[\"huggingface-router\",\"huggingface\",\"hf-router\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"amazon-bedrock\":{\"id\":\"amazon-bedrock\",\"aliases\":[\"amazon-bedrock\",\"bedrock\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"azure-foundry\":{\"id\":\"azure-foundry\",\"aliases\":[\"azure-foundry\",\"azure-ai-foundry\",\"microsoft-foundry\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"vertex-ai\":{\"id\":\"vertex-ai\",\"aliases\":[\"vertex-ai\",\"vertex-openai\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"databricks\":{\"id\":\"databricks\",\"aliases\":[\"databricks\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"baseten\":{\"id\":\"baseten\",\"aliases\":[\"baseten\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"groq\":{\"id\":\"groq\",\"aliases\":[\"groq\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"cerebras\":{\"id\":\"cerebras\",\"aliases\":[\"cerebras\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"deepinfra\":{\"id\":\"deepinfra\",\"aliases\":[\"deepinfra\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"sambanova\":{\"id\":\"sambanova\",\"aliases\":[\"sambanova\",\"sambanova-cloud\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"nebius\":{\"id\":\"nebius\",\"aliases\":[\"nebius\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"novita\":{\"id\":\"novita\",\"aliases\":[\"novita\",\"novita-ai\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"hyperbolic\":{\"id\":\"hyperbolic\",\"aliases\":[\"hyperbolic\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"siliconflow\":{\"id\":\"siliconflow\",\"aliases\":[\"siliconflow\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"friendli\":{\"id\":\"friendli\",\"aliases\":[\"friendli\",\"friendli-ai\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"cloudflare-workers-ai\":{\"id\":\"cloudflare-workers-ai\",\"aliases\":[\"cloudflare-workers-ai\",\"workers-ai\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"featherless\":{\"id\":\"featherless\",\"aliases\":[\"featherless\",\"featherless-ai\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"nscale\":{\"id\":\"nscale\",\"aliases\":[\"nscale\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"ovhcloud\":{\"id\":\"ovhcloud\",\"aliases\":[\"ovhcloud\",\"ovh\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"scaleway\":{\"id\":\"scaleway\",\"aliases\":[\"scaleway\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"nvidia-nim\":{\"id\":\"nvidia-nim\",\"aliases\":[\"nvidia-nim\",\"nim\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"runpod-vllm\":{\"id\":\"runpod-vllm\",\"aliases\":[\"runpod-vllm\",\"runpod\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"sagemaker-vllm\":{\"id\":\"sagemaker-vllm\",\"aliases\":[\"sagemaker-vllm\",\"sagemaker\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"vllm\":{\"id\":\"vllm\",\"aliases\":[\"vllm\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"ollama\":{\"id\":\"ollama\",\"aliases\":[\"ollama\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"lm-studio\":{\"id\":\"lm-studio\",\"aliases\":[\"lm-studio\",\"lmstudio\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"llama-cpp\":{\"id\":\"llama-cpp\",\"aliases\":[\"llama-cpp\",\"llama.cpp\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"localai\":{\"id\":\"localai\",\"aliases\":[\"localai\",\"local-ai\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"baseten-engine\":{\"id\":\"baseten-engine\",\"aliases\":[\"baseten-engine\",\"truss\"],\"transport\":\"openai-chat\",\"generatedClient\":\"OpenAICompatibleClient\",\"catalogStatus\":\"descriptor-covered\"},\"typesafe\":{\"id\":\"typesafe\",\"aliases\":[\"typesafe\"],\"transport\":\"typesafe-system-one\",\"generatedClient\":\"AxAITypesafeClient\",\"catalogStatus\":\"descriptor-covered\"},\"openai-decisions\":{\"id\":\"openai-decisions\",\"aliases\":[\"openai-decisions\"],\"transport\":\"openai-decisions\",\"generatedClient\":\"AxAIOpenAIDecisionsClient\",\"catalogStatus\":\"descriptor-covered\"},\"google-gemini-decisions\":{\"id\":\"google-gemini-decisions\",\"aliases\":[\"google-gemini-decisions\"],\"transport\":\"google-gemini-decisions\",\"generatedClient\":\"AxAIGoogleGeminiDecisionsClient\",\"catalogStatus\":\"descriptor-covered\"}},\"deferredCatalogProviderIds\":[]}\n")
-    return registry
-
-
 def provider_resolve_profile(profile: str) -> Any:
     _core_coverage_mark("provider_resolve_profile")
     normalized = _core_string_lower(profile)
@@ -9018,52 +9162,6 @@ def provider_resolve_profile(profile: str) -> Any:
     resolved["known"] = is_known
     resolved["input"] = profile
     return resolved
-
-
-def _ai_append_thought_deltas_impl(existing: list[Any], incoming: list[Any]) -> None:
-    _core_coverage_mark("_ai_append_thought_deltas_impl")
-    for block in incoming:
-        empty = {}
-        copy = _core_map_merge(block, empty)
-        encrypted = _core_get(block, "encrypted", False)
-        signature = _core_get(block, "signature", "")
-        has_signature = _core_truthy(signature)
-        without_signature = _core_not(has_signature)
-        opaque = _core_and(encrypted, without_signature)
-        if opaque:
-            existing.append(copy)
-            continue
-        else:
-            pass
-        count = _core_len(existing)
-        last_index = _core_add(count, -1)
-        last = _core_list_get(existing, last_index, empty)
-        last_signature = _core_get(last, "signature", "")
-        last_open = _core_not(last_signature)
-        last_encrypted = _core_get(last, "encrypted", False)
-        same_kind = _core_eq(last_encrypted, encrypted)
-        has_last = _core_gt(count, 0)
-        legacy = _core_map_contains(block, "encrypted")
-        id = _core_get(block, "id", "")
-        phase = _core_get(block, "phase", "")
-        identified = _core_or(id, phase)
-        unidentified = _core_not(identified)
-        merge = _core_and(has_last, last_open)
-        merge = _core_and(merge, same_kind)
-        merge = _core_and(merge, legacy)
-        merge = _core_and(merge, unidentified)
-        if merge:
-            old_data = _core_get(last, "data", "")
-            data = _core_get(block, "data", "")
-            joined = _core_add(old_data, data)
-            last["data"] = joined
-            if has_signature:
-                last["signature"] = signature
-            else:
-                pass
-        else:
-            existing.append(copy)
-    return None
 
 
 def provider_model_catalog_summary() -> Any:
@@ -9109,115 +9207,49 @@ def provider_model_catalog(options: Any) -> Any:
     return selected
 
 
-def _fold_chat_stream_chunk_impl(target: Any, chunk: Any) -> None:
-    _core_coverage_mark("_fold_chat_stream_chunk_impl")
-    _ai_merge_citation_metadata(target, chunk)
-    trusted = _core_get(chunk, "decisionContext", None)
-    has_trusted = _core_is_not_none(trusted)
-    if has_trusted:
-        target["decisionContext"] = trusted
-    else:
-        pass
-    content = _core_get(chunk, "content", None)
-    content_text = _core_type_is(content, "string")
-    if content_text:
-        old_content = _core_get(target, "content", "")
-        joined_content = _core_add(old_content, content)
-        target["content"] = joined_content
-    else:
-        pass
-    thought = _core_get(chunk, "thought", None)
-    thought_text = _core_type_is(thought, "string")
-    if thought_text:
-        old_thought = _core_get(target, "thought", "")
-        joined_thought = _core_add(old_thought, thought)
-        target["thought"] = joined_thought
-    else:
-        pass
-    blocks_snake = _core_get(chunk, "thought_blocks", None)
-    blocks = _core_get(chunk, "thoughtBlocks", blocks_snake)
-    blocks_list = _core_type_is(blocks, "list")
-    if blocks_list:
-        empty_blocks = []
-        target_blocks = _core_get(target, "thought_blocks", empty_blocks)
-        _ai_append_thought_deltas_impl(target_blocks, blocks)
-        target["thought_blocks"] = target_blocks
-        display = _core_get(target, "thought", None)
-        display_text = _core_type_is(display, "string")
-        if display_text:
-            visible_parts = []
-            for block in target_blocks:
-                encrypted = _core_get(block, "encrypted", False)
-                visible = _core_not(encrypted)
-                if visible:
-                    data = _core_get(block, "data", "")
-                    visible_parts.append(data)
-                else:
-                    pass
-            visible_text = _core_string_join("", visible_parts)
-            target["thought"] = visible_text
+def _ai_append_thought_deltas_impl(existing: list[Any], incoming: list[Any]) -> None:
+    _core_coverage_mark("_ai_append_thought_deltas_impl")
+    for block in incoming:
+        empty = {}
+        copy = _core_map_merge(block, empty)
+        encrypted = _core_get(block, "encrypted", False)
+        signature = _core_get(block, "signature", "")
+        has_signature = _core_truthy(signature)
+        without_signature = _core_not(has_signature)
+        opaque = _core_and(encrypted, without_signature)
+        if opaque:
+            existing.append(copy)
+            continue
         else:
             pass
-    else:
-        pass
-    empty_deltas = []
-    deltas_snake = _core_get(chunk, "function_calls", empty_deltas)
-    deltas = _core_get(chunk, "functionCalls", deltas_snake)
-    empty_calls = []
-    calls = _core_get(target, "function_calls", empty_calls)
-    for delta in deltas:
-        delta_id = _core_get(delta, "id", None)
-        existing = _core_none()
-        for candidate in calls:
-            candidate_id = _core_get(candidate, "id", None)
-            same_id = _core_eq(candidate_id, delta_id)
-            if same_id:
-                existing = candidate
+        count = _core_len(existing)
+        last_index = _core_add(count, -1)
+        last = _core_list_get(existing, last_index, empty)
+        last_signature = _core_get(last, "signature", "")
+        last_open = _core_not(last_signature)
+        last_encrypted = _core_get(last, "encrypted", False)
+        same_kind = _core_eq(last_encrypted, encrypted)
+        has_last = _core_gt(count, 0)
+        legacy = _core_map_contains(block, "encrypted")
+        id = _core_get(block, "id", "")
+        phase = _core_get(block, "phase", "")
+        identified = _core_or(id, phase)
+        unidentified = _core_not(identified)
+        merge = _core_and(has_last, last_open)
+        merge = _core_and(merge, same_kind)
+        merge = _core_and(merge, legacy)
+        merge = _core_and(merge, unidentified)
+        if merge:
+            old_data = _core_get(last, "data", "")
+            data = _core_get(block, "data", "")
+            joined = _core_add(old_data, data)
+            last["data"] = joined
+            if has_signature:
+                last["signature"] = signature
             else:
                 pass
-        new_call = _core_is_none(existing)
-        if new_call:
-            calls.append(delta)
         else:
-            empty_function = {}
-            existing_fn = _core_get(existing, "function", empty_function)
-            delta_fn = _core_get(delta, "function", empty_function)
-            name = _core_get(delta_fn, "name", None)
-            name_text = _core_type_is(name, "string")
-            name_nonempty = _core_truthy(name)
-            append_name = _core_and(name_text, name_nonempty)
-            if append_name:
-                old_name = _core_get(existing_fn, "name", "")
-                joined_name = _core_add(old_name, name)
-                existing_fn["name"] = joined_name
-            else:
-                pass
-            params = _core_get(delta_fn, "params", None)
-            params_text = _core_type_is(params, "string")
-            params_nonempty = _core_truthy(params)
-            append_params = _core_and(params_text, params_nonempty)
-            if append_params:
-                old_params = _core_get(existing_fn, "params", "")
-                joined_params = _core_add(old_params, params)
-                existing_fn["params"] = joined_params
-            else:
-                pass
-            params_object = _core_type_is(params, "object")
-            if params_object:
-                existing_fn["params"] = params
-            else:
-                pass
-            existing["function"] = existing_fn
-    target["function_calls"] = calls
-    finish_snake = _core_get(chunk, "finish_reason", None)
-    finish = _core_get(chunk, "finishReason", finish_snake)
-    finish_text = _core_type_is(finish, "string")
-    finish_nonempty = _core_truthy(finish)
-    has_finish = _core_and(finish_text, finish_nonempty)
-    if has_finish:
-        target["finish_reason"] = finish
-    else:
-        pass
+            existing.append(copy)
     return None
 
 
@@ -9405,6 +9437,118 @@ def provider_estimate_cost(model_usage: Any, model_info_overrides: Any) -> numbe
     return total_cost
 
 
+def _fold_chat_stream_chunk_impl(target: Any, chunk: Any) -> None:
+    _core_coverage_mark("_fold_chat_stream_chunk_impl")
+    _ai_merge_citation_metadata(target, chunk)
+    trusted = _core_get(chunk, "decisionContext", None)
+    has_trusted = _core_is_not_none(trusted)
+    if has_trusted:
+        target["decisionContext"] = trusted
+    else:
+        pass
+    content = _core_get(chunk, "content", None)
+    content_text = _core_type_is(content, "string")
+    if content_text:
+        old_content = _core_get(target, "content", "")
+        joined_content = _core_add(old_content, content)
+        target["content"] = joined_content
+    else:
+        pass
+    thought = _core_get(chunk, "thought", None)
+    thought_text = _core_type_is(thought, "string")
+    if thought_text:
+        old_thought = _core_get(target, "thought", "")
+        joined_thought = _core_add(old_thought, thought)
+        target["thought"] = joined_thought
+    else:
+        pass
+    blocks_snake = _core_get(chunk, "thought_blocks", None)
+    blocks = _core_get(chunk, "thoughtBlocks", blocks_snake)
+    blocks_list = _core_type_is(blocks, "list")
+    if blocks_list:
+        empty_blocks = []
+        target_blocks = _core_get(target, "thought_blocks", empty_blocks)
+        _ai_append_thought_deltas_impl(target_blocks, blocks)
+        target["thought_blocks"] = target_blocks
+        display = _core_get(target, "thought", None)
+        display_text = _core_type_is(display, "string")
+        if display_text:
+            visible_parts = []
+            for block in target_blocks:
+                encrypted = _core_get(block, "encrypted", False)
+                visible = _core_not(encrypted)
+                if visible:
+                    data = _core_get(block, "data", "")
+                    visible_parts.append(data)
+                else:
+                    pass
+            visible_text = _core_string_join("", visible_parts)
+            target["thought"] = visible_text
+        else:
+            pass
+    else:
+        pass
+    empty_deltas = []
+    deltas_snake = _core_get(chunk, "function_calls", empty_deltas)
+    deltas = _core_get(chunk, "functionCalls", deltas_snake)
+    empty_calls = []
+    calls = _core_get(target, "function_calls", empty_calls)
+    for delta in deltas:
+        delta_id = _core_get(delta, "id", None)
+        existing = _core_none()
+        for candidate in calls:
+            candidate_id = _core_get(candidate, "id", None)
+            same_id = _core_eq(candidate_id, delta_id)
+            if same_id:
+                existing = candidate
+            else:
+                pass
+        new_call = _core_is_none(existing)
+        if new_call:
+            calls.append(delta)
+        else:
+            empty_function = {}
+            existing_fn = _core_get(existing, "function", empty_function)
+            delta_fn = _core_get(delta, "function", empty_function)
+            name = _core_get(delta_fn, "name", None)
+            name_text = _core_type_is(name, "string")
+            name_nonempty = _core_truthy(name)
+            append_name = _core_and(name_text, name_nonempty)
+            if append_name:
+                old_name = _core_get(existing_fn, "name", "")
+                joined_name = _core_add(old_name, name)
+                existing_fn["name"] = joined_name
+            else:
+                pass
+            params = _core_get(delta_fn, "params", None)
+            params_text = _core_type_is(params, "string")
+            params_nonempty = _core_truthy(params)
+            append_params = _core_and(params_text, params_nonempty)
+            if append_params:
+                old_params = _core_get(existing_fn, "params", "")
+                joined_params = _core_add(old_params, params)
+                existing_fn["params"] = joined_params
+            else:
+                pass
+            params_object = _core_type_is(params, "object")
+            if params_object:
+                existing_fn["params"] = params
+            else:
+                pass
+            existing["function"] = existing_fn
+    target["function_calls"] = calls
+    finish_snake = _core_get(chunk, "finish_reason", None)
+    finish = _core_get(chunk, "finishReason", finish_snake)
+    finish_text = _core_type_is(finish, "string")
+    finish_nonempty = _core_truthy(finish)
+    has_finish = _core_and(finish_text, finish_nonempty)
+    if has_finish:
+        target["finish_reason"] = finish
+    else:
+        pass
+    return None
+
+
 def ai_custom_labels(service_options: Any, call_options: Any, sanitize: bool) -> Any:
     _core_coverage_mark("ai_custom_labels")
     empty = {}
@@ -9445,36 +9589,6 @@ def ai_custom_labels(service_options: Any, call_options: Any, sanitize: bool) ->
                 pass
             sanitized[key] = text
     return sanitized
-
-
-def ai_redact_headers(headers: Any) -> Any:
-    _core_coverage_mark("ai_redact_headers")
-    sensitive = []
-    sensitive.append("authorization")
-    sensitive.append("proxy-authorization")
-    sensitive.append("x-api-key")
-    sensitive.append("api-key")
-    sensitive.append("apikey")
-    sensitive.append("x-goog-api-key")
-    sensitive.append("x-amz-security-token")
-    sensitive.append("cookie")
-    sensitive.append("set-cookie")
-    redacted = {}
-    headers_map = _core_type_is(headers, "object")
-    if headers_map:
-        pass
-    else:
-        return redacted
-    keys = _core_map_keys(headers)
-    for key in keys:
-        value = _core_get(headers, key, None)
-        lower = _core_string_lower(key)
-        masked = _core_contains(sensitive, lower)
-        if masked:
-            redacted[key] = "***"
-        else:
-            redacted[key] = value
-    return redacted
 
 
 def provider_route_request_requirements(request: Any) -> Any:
@@ -9617,6 +9731,36 @@ def provider_route_request_requirements(request: Any) -> Any:
     else:
         pass
     return requirements
+
+
+def ai_redact_headers(headers: Any) -> Any:
+    _core_coverage_mark("ai_redact_headers")
+    sensitive = []
+    sensitive.append("authorization")
+    sensitive.append("proxy-authorization")
+    sensitive.append("x-api-key")
+    sensitive.append("api-key")
+    sensitive.append("apikey")
+    sensitive.append("x-goog-api-key")
+    sensitive.append("x-amz-security-token")
+    sensitive.append("cookie")
+    sensitive.append("set-cookie")
+    redacted = {}
+    headers_map = _core_type_is(headers, "object")
+    if headers_map:
+        pass
+    else:
+        return redacted
+    keys = _core_map_keys(headers)
+    for key in keys:
+        value = _core_get(headers, key, None)
+        lower = _core_string_lower(key)
+        masked = _core_contains(sensitive, lower)
+        if masked:
+            redacted[key] = "***"
+        else:
+            redacted[key] = value
+    return redacted
 
 
 def ai_http_status_text(status: int) -> str:
@@ -10016,21 +10160,6 @@ def provider_route_preprocess_request(features: Any, request: Any, processing: A
     return out
 
 
-def router_embed_request(request: Any, model: Any, embed_model: Any) -> Any:
-    _core_coverage_mark("router_embed_request")
-    empty = {}
-    out = _core_map_merge(empty, request)
-    chat_key = _core_truthy(model)
-    embed_key = _core_truthy(embed_model)
-    service_key = _core_or(chat_key, embed_key)
-    if service_key:
-        pass
-    else:
-        _core_map_delete(out, "embedModel")
-        _core_map_delete(out, "embed_model")
-    return out
-
-
 def _provider_route_file_content(features: Any, part: Any, processing: Any, slot: str) -> Any:
     _core_coverage_mark("_provider_route_file_content")
     citation_config = _core_get(part, "citations", None)
@@ -10080,49 +10209,19 @@ def _provider_route_file_content(features: Any, part: Any, processing: Any, slot
     return out
 
 
-def router_embed_route(request: Any, entries: Any) -> Any:
-    _core_coverage_mark("router_embed_route")
-    snake = _core_get(request, "embed_model", None)
-    key = _core_get(request, "embedModel", snake)
-    has_key = _core_truthy(key)
-    if has_key:
+def router_embed_request(request: Any, model: Any, embed_model: Any) -> Any:
+    _core_coverage_mark("router_embed_request")
+    empty = {}
+    out = _core_map_merge(empty, request)
+    chat_key = _core_truthy(model)
+    embed_key = _core_truthy(embed_model)
+    service_key = _core_or(chat_key, embed_key)
+    if service_key:
         pass
     else:
-        error = _core_runtime_error("Embed model key must be specified for multi-service")
-        raise error
-    empty = []
-    for entry in entries:
-        service_key = _core_get(entry, "key", None)
-        models = _core_get(entry, "models", empty)
-        for model in models:
-            model_key = _core_get(model, "key", None)
-            matches = _core_eq(model_key, key)
-            if matches:
-                chat_model = _core_get(model, "model", None)
-                embed_snake = _core_get(model, "embed_model", None)
-                embed_model = _core_get(model, "embedModel", embed_snake)
-                forwarded = router_embed_request(request, chat_model, embed_model)
-                out = {}
-                out["key"] = service_key
-                out["request"] = forwarded
-                return out
-            else:
-                pass
-    for entry in entries:
-        service_key = _core_get(entry, "key", None)
-        matches = _core_eq(service_key, key)
-        if matches:
-            none = _core_none()
-            forwarded = router_embed_request(request, none, none)
-            out = {}
-            out["key"] = service_key
-            out["request"] = forwarded
-            return out
-        else:
-            pass
-    message = _core_string_format("No service found for embed model key: {}", key)
-    error = _core_runtime_error(message)
-    raise error
+        _core_map_delete(out, "embedModel")
+        _core_map_delete(out, "embed_model")
+    return out
 
 
 def provider_route_file_extractions(features: Any, request: Any) -> Any:
@@ -10172,57 +10271,49 @@ def provider_route_file_extractions(features: Any, request: Any) -> Any:
     return tasks
 
 
-def _ai_merge_citation_metadata(target: Any, incoming: Any) -> None:
-    _core_coverage_mark("_ai_merge_citation_metadata")
+def router_embed_route(request: Any, entries: Any) -> Any:
+    _core_coverage_mark("router_embed_route")
+    snake = _core_get(request, "embed_model", None)
+    key = _core_get(request, "embedModel", snake)
+    has_key = _core_truthy(key)
+    if has_key:
+        pass
+    else:
+        error = _core_runtime_error("Embed model key must be specified for multi-service")
+        raise error
     empty = []
-    snake = _core_get(incoming, "text_blocks", None)
-    updates = _core_get(incoming, "textBlocks", snake)
-    has_blocks = _core_type_is(updates, "list")
-    if has_blocks:
-        blocks = _core_get(target, "text_blocks", empty)
-        for update in updates:
-            index = _core_get(update, "index", 0)
-            next = []
-            found = False
-            for block in blocks:
-                old_index = _core_get(block, "index", 0)
-                same = _core_eq(index, old_index)
-                if same:
-                    next.append(update)
-                    found = True
-                else:
-                    next.append(block)
-            if found:
-                pass
+    for entry in entries:
+        service_key = _core_get(entry, "key", None)
+        models = _core_get(entry, "models", empty)
+        for model in models:
+            model_key = _core_get(model, "key", None)
+            matches = _core_eq(model_key, key)
+            if matches:
+                chat_model = _core_get(model, "model", None)
+                embed_snake = _core_get(model, "embed_model", None)
+                embed_model = _core_get(model, "embedModel", embed_snake)
+                forwarded = router_embed_request(request, chat_model, embed_model)
+                out = {}
+                out["key"] = service_key
+                out["request"] = forwarded
+                return out
             else:
-                next.append(update)
-            blocks = next
-        target["text_blocks"] = blocks
-    else:
-        pass
-    updates = _core_get(incoming, "citations", None)
-    has_citations = _core_type_is(updates, "list")
-    if has_citations:
-        citations = []
-        previous = _core_get(target, "citations", empty)
-        for citation in previous:
-            citations.append(citation)
-        for citation in updates:
-            found = False
-            for existing in citations:
-                same = _core_eq(citation, existing)
-                if same:
-                    found = True
-                else:
-                    pass
-            if found:
                 pass
-            else:
-                citations.append(citation)
-        target["citations"] = citations
-    else:
-        pass
-    return None
+    for entry in entries:
+        service_key = _core_get(entry, "key", None)
+        matches = _core_eq(service_key, key)
+        if matches:
+            none = _core_none()
+            forwarded = router_embed_request(request, none, none)
+            out = {}
+            out["key"] = service_key
+            out["request"] = forwarded
+            return out
+        else:
+            pass
+    message = _core_string_format("No service found for embed model key: {}", key)
+    error = _core_runtime_error(message)
+    raise error
 
 
 def _provider_route_score(provider: Any, requirements: Any) -> Any:
@@ -10424,6 +10515,59 @@ def _provider_route_score(provider: Any, requirements: Any) -> Any:
     out["missingCapabilities"] = missing
     out["supportedCapabilities"] = supported
     return out
+
+
+def _ai_merge_citation_metadata(target: Any, incoming: Any) -> None:
+    _core_coverage_mark("_ai_merge_citation_metadata")
+    empty = []
+    snake = _core_get(incoming, "text_blocks", None)
+    updates = _core_get(incoming, "textBlocks", snake)
+    has_blocks = _core_type_is(updates, "list")
+    if has_blocks:
+        blocks = _core_get(target, "text_blocks", empty)
+        for update in updates:
+            index = _core_get(update, "index", 0)
+            next = []
+            found = False
+            for block in blocks:
+                old_index = _core_get(block, "index", 0)
+                same = _core_eq(index, old_index)
+                if same:
+                    next.append(update)
+                    found = True
+                else:
+                    next.append(block)
+            if found:
+                pass
+            else:
+                next.append(update)
+            blocks = next
+        target["text_blocks"] = blocks
+    else:
+        pass
+    updates = _core_get(incoming, "citations", None)
+    has_citations = _core_type_is(updates, "list")
+    if has_citations:
+        citations = []
+        previous = _core_get(target, "citations", empty)
+        for citation in previous:
+            citations.append(citation)
+        for citation in updates:
+            found = False
+            for existing in citations:
+                same = _core_eq(citation, existing)
+                if same:
+                    found = True
+                else:
+                    pass
+            if found:
+                pass
+            else:
+                citations.append(citation)
+        target["citations"] = citations
+    else:
+        pass
+    return None
 
 
 def provider_route_recommendation(providers: Any, request: Any, options: Any) -> Any:
@@ -14328,6 +14472,7 @@ def _openai_responses_tool_spec_impl(fn: Any) -> Any:
     tool["name"] = name
     tool["description"] = description
     tool["parameters"] = parameters
+    tool["strict"] = False
     return tool
 
 
@@ -14380,17 +14525,7 @@ def _openai_responses_input_item_impl(message: Any) -> Any:
     role = _core_get(message, "role", None)
     is_function = _core_eq(role, "function")
     if is_function:
-        message_id = _core_get(message, "id", None)
-        message_content = _core_get(message, "content", None)
-        call_id_legacy = _core_get(message, "function_call_id", None)
-        call_id_snake = _core_get(message, "function_id", call_id_legacy)
-        call_id_camel = _core_get(message, "functionId", call_id_snake)
-        call_id = _core_coalesce(call_id_camel, message_id)
-        result = _core_get(message, "result", message_content)
-        out = {}
-        out["type"] = "function_call_output"
-        out["call_id"] = call_id
-        out["output"] = result
+        out = _openai_responses_tool_output_impl(message)
         return out
     else:
         pass
@@ -14410,6 +14545,50 @@ def _openai_responses_input_item_impl(message: Any) -> Any:
         out["phase"] = phase
     else:
         pass
+    return out
+
+
+def _openai_responses_tool_output_impl(message: Any) -> Any:
+    _core_coverage_mark("_openai_responses_tool_output_impl")
+    message_id = _core_get(message, "id", None)
+    call_id_legacy = _core_get(message, "function_call_id", None)
+    call_id_snake = _core_get(message, "function_id", call_id_legacy)
+    call_id_camel = _core_get(message, "functionId", call_id_snake)
+    call_id = _core_coalesce(call_id_camel, message_id)
+    legacy_output = _core_get(message, "output", "")
+    legacy_content = _core_get(message, "content", legacy_output)
+    result = _core_get(message, "result", legacy_content)
+    content = _tool_result_content_impl(message)
+    count = _core_len(content)
+    has_content = _core_gt(count, 0)
+    if has_content:
+        parts = []
+        for part in content:
+            kind = _core_get(part, "type", None)
+            is_file = _core_eq(kind, "file")
+            mapped = {}
+            if is_file:
+                mime = _core_get(part, "mimeType", None)
+                data = _core_get(part, "data", None)
+                file_data = _core_string_format("data:{};base64,{}", mime, data)
+                mapped["type"] = "input_file"
+                mapped["file_data"] = file_data
+                filename = _core_get(part, "filename", None)
+                has_filename = _core_is_not_none(filename)
+                if has_filename:
+                    mapped["filename"] = filename
+                else:
+                    pass
+            else:
+                mapped = _openai_responses_content_part_impl(part, "function")
+            parts.append(mapped)
+        result = parts
+    else:
+        pass
+    out = {}
+    out["type"] = "function_call_output"
+    out["call_id"] = call_id
+    out["output"] = result
     return out
 
 
@@ -16211,6 +16390,8 @@ def _gemini_build_chat_request(request: AxChatRequest, options: Any, is_vertex: 
     system_parts = []
     contents = []
     function_names = {}
+    model = _core_get(request, "model", "gemini-3.6-flash")
+    native_media = _core_regex_match("^gemini-([3-9]|[1-9][0-9]+)[.-]", model)
     for message in prompt:
         role = _core_get(message, "role", None)
         is_system = _core_eq(role, "system")
@@ -16218,7 +16399,7 @@ def _gemini_build_chat_request(request: AxChatRequest, options: Any, is_vertex: 
             system_text = _core_get(message, "content", "")
             system_parts.append(system_text)
         else:
-            mapped = _gemini_message_impl(message, function_names)
+            mapped = _gemini_message_impl(message, function_names, native_media)
             has_mapped = _core_is_not_none(mapped)
             if has_mapped:
                 contents.append(mapped)
@@ -16239,7 +16420,6 @@ def _gemini_build_chat_request(request: AxChatRequest, options: Any, is_vertex: 
     else:
         pass
     payload["contents"] = contents
-    model = _core_get(request, "model", "gemini-3.6-flash")
     is_hydrogen = _core_eq(model, "gemini-4-hydrogen")
     if is_hydrogen:
         cache_snake = _core_get(options, "context_cache", None)
@@ -16612,7 +16792,7 @@ def _gemini_apply_model_config_impl(payload: Any, model: str, model_config: Any,
     return None
 
 
-def _gemini_message_impl(message: Any, function_names: Any) -> Any:
+def _gemini_message_impl(message: Any, function_names: Any, native_media: bool) -> Any:
     _core_coverage_mark("_gemini_message_impl")
     role = _core_get(message, "role", None)
     is_user = _core_eq(role, "user")
@@ -16742,7 +16922,74 @@ def _gemini_message_impl(message: Any, function_names: Any) -> Any:
         part = {}
         part["functionResponse"] = function_response
         parts = []
+        extra_parts = []
+        empty_content = []
+        content_parts = _core_get(message, "content", empty_content)
+        media = []
+        refs = []
+        media_index = 1
+        for content_part in content_parts:
+            content_type = _core_get(content_part, "type", "text")
+            is_url = _core_eq(content_type, "url")
+            if is_url:
+                descriptions = []
+                metadata_keys = []
+                metadata_keys.append("title")
+                metadata_keys.append("description")
+                metadata_keys.append("url")
+                for key in metadata_keys:
+                    value = _core_get(content_part, key, None)
+                    has_value = _core_truthy(value)
+                    if has_value:
+                        descriptions.append(value)
+                    else:
+                        pass
+                url_description = _core_string_join("\n", descriptions)
+                text = _core_get(content_part, "cachedContent", url_description)
+                mapped = {}
+                mapped["text"] = text
+                extra_parts.append(mapped)
+            else:
+                mapped = _gemini_content_part_impl(content_part)
+                inline = _core_get(mapped, "inlineData", None)
+                file = _core_get(mapped, "fileData", None)
+                has_inline = _core_is_not_none(inline)
+                has_file = _core_is_not_none(file)
+                is_audio = _core_eq(content_type, "audio")
+                if is_audio:
+                    mime = _core_get(content_part, "mimeType", "application/octet-stream")
+                    inline["mimeType"] = mime
+                    mapped["inlineData"] = inline
+                else:
+                    pass
+                has_media = _core_or(has_inline, has_file)
+                nest_media = _core_and(native_media, has_media)
+                if nest_media:
+                    display_name = _core_string_format("media-{}", media_index)
+                    if has_inline:
+                        inline["displayName"] = display_name
+                        mapped["inlineData"] = inline
+                    else:
+                        file["displayName"] = display_name
+                        mapped["fileData"] = file
+                    ref = {}
+                    ref["$ref"] = display_name
+                    media.append(mapped)
+                    refs.append(ref)
+                    media_index = _core_add(media_index, 1)
+                else:
+                    extra_parts.append(mapped)
+        has_media = _core_truthy(media)
+        if has_media:
+            response["media"] = refs
+            function_response["response"] = response
+            function_response["parts"] = media
+            part["functionResponse"] = function_response
+        else:
+            pass
         parts.append(part)
+        for extra in extra_parts:
+            parts.append(extra)
         out = {}
         out["role"] = "user"
         out["parts"] = parts
@@ -17720,6 +17967,25 @@ def _anthropic_message_impl(message: Any) -> Any:
         block = {}
         block["type"] = "tool_result"
         result = _core_get(message, "result", "")
+        tool_parts = _tool_result_content_impl(message)
+        count = _core_len(tool_parts)
+        has_content = _core_gt(count, 0)
+        if has_content:
+            mapped_parts = []
+            for part in tool_parts:
+                kind = _core_get(part, "type", None)
+                is_image = _core_eq(kind, "image")
+                mapped = {}
+                if is_image:
+                    mapped = _anthropic_content_part_impl(part)
+                else:
+                    text = _tool_result_part_text_impl(part)
+                    mapped["type"] = "text"
+                    mapped["text"] = text
+                mapped_parts.append(mapped)
+            result = mapped_parts
+        else:
+            pass
         block["content"] = result
         function_id = _core_get(message, "function_id", None)
         function_id_camel = _core_get(message, "functionId", function_id)

@@ -93,6 +93,8 @@ struct Value {
 using AxUsageContext = Value;
 using AxUsageEvent = Value;
 using AxUsageObserver = std::function<void(AxUsageEvent)>;
+using AxBeforeExecutionEvent = Value;
+using AxBeforeExecution = std::function<bool(const AxBeforeExecutionEvent&)>;
 using AxStreamHandler = std::function<bool(const Value&)>;
 using AxTransportStreamHandler = std::function<bool(Value)>;
 
@@ -220,6 +222,8 @@ AxFunctionResultFormatterHandle function_result_formatter(AxFunctionResultFormat
 // the AxGen sets one. An empty function restores the default.
 void set_function_result_formatter(AxFunctionResultFormatter fn);
 
+// An empty function clears the process-wide execution guard.
+void set_before_execution(AxBeforeExecution guard);
 void set_usage_observer(AxUsageObserver observer);
 void set_rate_limiter(AxRateLimiter limiter);
 void set_tracer(std::shared_ptr<AxTracer> tracer);
@@ -266,6 +270,11 @@ class AxDecisionRefusalError : public AxError {
   Value provenance;
   AxDecisionRefusalError(std::string path, Value source) : AxError("decision", "Decision refused: " + path, "AxDecisionRefusalError"), field_path(std::move(path)), provenance(std::move(source)) {}
 };
+class AxExecutionDeniedError : public AxError {
+ public:
+  explicit AxExecutionDeniedError(const AxError& error) : AxError(error) {}
+};
+
 class AxGenerateError : public AxError {
  public:
   explicit AxGenerateError(const AxError& error) : AxError(error) {}
@@ -535,7 +544,7 @@ struct Core {
   static Value axgen_apply_context_cache(Value gen, Value messages, Value options);
   static Value axgen_memory_add_request(Value gen, Value messages);
   static Value axgen_memory_add_response(Value gen, Value request, Value response);
-  static Value axgen_memory_add_function_result(Value gen, Value call, Value result, Value ok, Value result_text = Value());
+  static Value axgen_memory_add_function_result(Value gen, Value call, Value result, Value ok, Value result_text = Value(), Value content = Value());
   static Value axgen_memory_add_correction(Value gen, Value response, Value error);
   static Value axgen_memory_cleanup_corrections(Value gen);
   static Value axgen_record_chat_log(Value gen, Value request, Value response);
@@ -565,6 +574,7 @@ struct Core {
   static Value agent_transcribe(Value client, Value request, Value options);
   static Value axgen_speak(Value client, Value request, Value options);
   static Value agent_callable_invoke(Value state, Value request, Value options);
+  static Value agent_callable_invoke_group(Value state, Value requests, Value options);
   static Value stream_event_content_parts(Value event);
   static Value openai_normalize_chat_response(Value raw);
   static Value openai_normalize_stream_delta(Value raw, Value state);
@@ -1052,7 +1062,9 @@ class OpenAICompatibleClient : public AxBaseAI {
   void stream_each(Value request, AxStreamHandler handler) override;
   void stream_each(Value request, AxStreamHandler handler, Value options) override;
   Value transcribe(Value request) override;
+  Value transcribe(Value request, Value options) override;
   Value speak(Value request) override;
+  Value speak(Value request, Value options) override;
   std::vector<Value> realtime(Value events);
   Value realtime_audio_setup(Value request);
   Value realtime_audio_input(Value request);
