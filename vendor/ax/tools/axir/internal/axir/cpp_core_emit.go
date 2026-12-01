@@ -95,14 +95,12 @@ func emitCppCoreFunction(names map[string]string, op Operation, name string) (st
 	var b strings.Builder
 	fmt.Fprintf(&b, "Value Core::%s(%s) {\n", name, strings.Join(args, ", "))
 	fmt.Fprintf(&b, "  axir_coverage_mark(%q);\n", name)
-	for _, stmt := range block.Stmts {
-		lines, err := emitCppCoreStmt(names, stmt, declared)
-		if err != nil {
-			return "", fmt.Errorf("@%s: %w", op.Symbol, err)
-		}
-		for _, line := range lines {
-			fmt.Fprintf(&b, "  %s\n", line)
-		}
+	lines, err := emitCppCoreBlock(names, block, declared)
+	if err != nil {
+		return "", fmt.Errorf("@%s: %w", op.Symbol, err)
+	}
+	for _, line := range lines {
+		fmt.Fprintf(&b, "  %s\n", line)
 	}
 	b.WriteString("}\n")
 	return b.String(), nil
@@ -116,6 +114,9 @@ func emitCppCoreStmt(names map[string]string, stmt CoreStmt, declared map[string
 		return []string{"continue;"}, nil
 	case "call":
 		callee := cppCallee(names, stmt.Callee)
+		if isConstantJSONParse(stmt) {
+			callee = "Core::json_parse_constant"
+		}
 		args := make([]string, 0, len(stmt.Args))
 		for _, arg := range stmt.Args {
 			args = append(args, cppLiteral(arg))
@@ -291,7 +292,20 @@ func emitCppRegionBlock(names map[string]string, block CoreBlock, declared map[s
 
 func emitCppCoreBlock(names map[string]string, block CoreBlock, declared map[string]bool) ([]string, error) {
 	var lines []string
-	for _, child := range block.Stmts {
+	constantGets := planConstantJSONGets(block.Stmts)
+	for index, child := range block.Stmts {
+		if _, ok := constantGets.parses[index]; ok {
+			continue
+		}
+		if parse, ok := constantGets.gets[index]; ok {
+			defaultValue := "Value()"
+			if _, ok := Attr(child.Op, "default"); ok {
+				defaultValue = cppAttrValue(child.Op, "default")
+			}
+			call := fmt.Sprintf("Core::json_parse_constant_get(%s, %s, %s)", cppLiteral(parse.Args[0]), cppLiteral(child.Key), defaultValue)
+			lines = append(lines, cppAssign(cppName(child.Result), call, declared))
+			continue
+		}
 		childLines, err := emitCppCoreStmt(names, child, declared)
 		if err != nil {
 			return nil, err

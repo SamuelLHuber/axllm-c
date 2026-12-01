@@ -36525,6 +36525,8 @@ func _gemini_message_impl(args ...Value) (Value, error) {
 	var v_message Value
 	var v_function_names Value
 	var v_native_media Value
+	var v_alternative Value
+	var v_alternatives Value
 	var v_args Value
 	var v_args_is_string Value
 	var v_call Value
@@ -36534,14 +36536,13 @@ func _gemini_message_impl(args ...Value) (Value, error) {
 	var v_calls Value
 	var v_calls_camel Value
 	var v_content Value
+	var v_content_count Value
 	var v_content_part Value
 	var v_content_parts Value
 	var v_content_type Value
-	var v_descriptions Value
 	var v_display_name Value
 	var v_empty_args Value
 	var v_empty_calls Value
-	var v_empty_content Value
 	var v_empty_first_block Value
 	var v_empty_thought_blocks Value
 	var v_explicit_name Value
@@ -36564,19 +36565,19 @@ func _gemini_message_impl(args ...Value) (Value, error) {
 	var v_has_media Value
 	var v_has_resolved_name Value
 	var v_has_thought_text Value
-	var v_has_value Value
 	var v_inline Value
 	var v_is_assistant Value
 	var v_is_audio Value
 	var v_is_first_call Value
 	var v_is_function Value
+	var v_is_media_part Value
+	var v_is_text Value
+	var v_is_text_like Value
 	var v_is_url Value
 	var v_is_user Value
-	var v_key Value
 	var v_mapped Value
 	var v_media Value
 	var v_media_index Value
-	var v_metadata_keys Value
 	var v_mime Value
 	var v_missing_resolved_name Value
 	var v_name Value
@@ -36595,7 +36596,6 @@ func _gemini_message_impl(args ...Value) (Value, error) {
 	var v_role Value
 	var v_sign_call Value
 	var v_sign_thought_part Value
-	var v_text Value
 	var v_text_part Value
 	var v_thought_block Value
 	var v_thought_blocks Value
@@ -36606,14 +36606,14 @@ func _gemini_message_impl(args ...Value) (Value, error) {
 	var v_thought_part Value
 	var v_thought_text Value
 	var v_thought_texts Value
-	var v_url_description Value
-	var v_value Value
 	if len(args) > 0 { v_message = args[0] }
 	_ = v_message
 	if len(args) > 1 { v_function_names = args[1] }
 	_ = v_function_names
 	if len(args) > 2 { v_native_media = args[2] }
 	_ = v_native_media
+	_ = v_alternative
+	_ = v_alternatives
 	_ = v_args
 	_ = v_args_is_string
 	_ = v_call
@@ -36623,14 +36623,13 @@ func _gemini_message_impl(args ...Value) (Value, error) {
 	_ = v_calls
 	_ = v_calls_camel
 	_ = v_content
+	_ = v_content_count
 	_ = v_content_part
 	_ = v_content_parts
 	_ = v_content_type
-	_ = v_descriptions
 	_ = v_display_name
 	_ = v_empty_args
 	_ = v_empty_calls
-	_ = v_empty_content
 	_ = v_empty_first_block
 	_ = v_empty_thought_blocks
 	_ = v_explicit_name
@@ -36653,19 +36652,19 @@ func _gemini_message_impl(args ...Value) (Value, error) {
 	_ = v_has_media
 	_ = v_has_resolved_name
 	_ = v_has_thought_text
-	_ = v_has_value
 	_ = v_inline
 	_ = v_is_assistant
 	_ = v_is_audio
 	_ = v_is_first_call
 	_ = v_is_function
+	_ = v_is_media_part
+	_ = v_is_text
+	_ = v_is_text_like
 	_ = v_is_url
 	_ = v_is_user
-	_ = v_key
 	_ = v_mapped
 	_ = v_media
 	_ = v_media_index
-	_ = v_metadata_keys
 	_ = v_mime
 	_ = v_missing_resolved_name
 	_ = v_name
@@ -36684,7 +36683,6 @@ func _gemini_message_impl(args ...Value) (Value, error) {
 	_ = v_role
 	_ = v_sign_call
 	_ = v_sign_thought_part
-	_ = v_text
 	_ = v_text_part
 	_ = v_thought_block
 	_ = v_thought_blocks
@@ -36695,8 +36693,6 @@ func _gemini_message_impl(args ...Value) (Value, error) {
 	_ = v_thought_part
 	_ = v_thought_text
 	_ = v_thought_texts
-	_ = v_url_description
-	_ = v_value
 	v_role = coreGet(v_message, "role", nil)
 	v_is_user = _core_eq(v_role, "user")
 	if coreTruthy(v_is_user) {
@@ -36837,6 +36833,19 @@ func _gemini_message_impl(args ...Value) (Value, error) {
 		// empty
 		}
 		v_result_value = coreGet(v_message, "result", nil)
+		{ v, err := _tool_result_content_impl(v_message); if err != nil { return nil, err }; v_content_parts = v }
+		v_content_count = _core_len(v_content_parts)
+		v_has_content = _core_gt(v_content_count, 0)
+		if coreTruthy(v_has_content) {
+			v_alternatives = MutableArray()
+			for _, v_content_part = range coreIter(v_content_parts) {
+				{ v, err := _tool_result_part_text_impl(v_content_part); if err != nil { return nil, err }; v_alternative = v }
+				v_alternatives = coreAppend(v_alternatives, v_alternative)
+			}
+			v_result_value = _core_string_join("\n", v_alternatives)
+		} else {
+		// empty
+		}
 		v_response = Object()
 		if err := coreSet(v_response, "result", v_result_value); err != nil { return nil, err }
 		v_function_response = Object()
@@ -36847,35 +36856,16 @@ func _gemini_message_impl(args ...Value) (Value, error) {
 		if err := coreSet(v_part, "functionResponse", v_function_response); err != nil { return nil, err }
 		v_parts = MutableArray()
 		v_extra_parts = MutableArray()
-		v_empty_content = MutableArray()
-		v_content_parts = coreGet(v_message, "content", v_empty_content)
 		v_media = MutableArray()
 		v_refs = MutableArray()
 		v_media_index = 1
 		for _, v_content_part = range coreIter(v_content_parts) {
 			v_content_type = coreGet(v_content_part, "type", "text")
+			v_is_text = _core_eq(v_content_type, "text")
 			v_is_url = _core_eq(v_content_type, "url")
-			if coreTruthy(v_is_url) {
-				v_descriptions = MutableArray()
-				v_metadata_keys = MutableArray()
-				v_metadata_keys = coreAppend(v_metadata_keys, "title")
-				v_metadata_keys = coreAppend(v_metadata_keys, "description")
-				v_metadata_keys = coreAppend(v_metadata_keys, "url")
-				for _, v_key = range coreIter(v_metadata_keys) {
-					v_value = coreGet(v_content_part, v_key, nil)
-					v_has_value = _core_truthy(v_value)
-					if coreTruthy(v_has_value) {
-						v_descriptions = coreAppend(v_descriptions, v_value)
-					} else {
-					// empty
-					}
-				}
-				v_url_description = _core_string_join("\n", v_descriptions)
-				v_text = coreGet(v_content_part, "cachedContent", v_url_description)
-				v_mapped = Object()
-				if err := coreSet(v_mapped, "text", v_text); err != nil { return nil, err }
-				v_extra_parts = coreAppend(v_extra_parts, v_mapped)
-			} else {
+			v_is_text_like = _core_or(v_is_text, v_is_url)
+			v_is_media_part = _core_not(v_is_text_like)
+			if coreTruthy(v_is_media_part) {
 				{ v, err := _gemini_content_part_impl(v_content_part); if err != nil { return nil, err }; v_mapped = v }
 				v_inline = coreGet(v_mapped, "inlineData", nil)
 				v_file = coreGet(v_mapped, "fileData", nil)
@@ -36908,6 +36898,8 @@ func _gemini_message_impl(args ...Value) (Value, error) {
 				} else {
 					v_extra_parts = coreAppend(v_extra_parts, v_mapped)
 				}
+			} else {
+			// empty
 			}
 		}
 		v_has_media = _core_truthy(v_media)
@@ -55517,7 +55509,7 @@ func _filter_optimization_components(args ...Value) (Value, error) {
 		v_kind = coreGet(v_component, "kind", "")
 		v_include = false
 		if coreTruthy(v_is_all) {
-			v_include = true
+			{ v, err := _optimization_component_tunable(v_component); if err != nil { return nil, err }; v_include = v }
 		} else {
 		// empty
 		}
@@ -55535,7 +55527,7 @@ func _filter_optimization_components(args ...Value) (Value, error) {
 			v_actor_match = _core_string_ends_with(v_id, ".actor")
 			v_actor_component_match = _core_contains(v_id, ".actor::")
 			v_actor_any_match = _core_or(v_actor_match, v_actor_component_match)
-			v_stage_instruction_match = _core_eq(v_id, "root::instruction")
+			{ v, err := _optimization_actor_stage_instruction(v_component); if err != nil { return nil, err }; v_stage_instruction_match = v }
 			v_actor_any_match = _core_or(v_actor_any_match, v_stage_instruction_match)
 			if coreTruthy(v_actor_any_match) {
 				v_include = true
@@ -71996,6 +71988,23 @@ func _date_iso_impl(args ...Value) (Value, error) {
 	return v_iso, nil
 }
 
+func _optimization_component_tunable(args ...Value) (Value, error) {
+	axirCoverageMark("_optimization_component_tunable")
+	var v_component Value
+	var v_alias Value
+	var v_is_alias Value
+	var v_tunable Value
+	if len(args) > 0 { v_component = args[0] }
+	_ = v_component
+	_ = v_alias
+	_ = v_is_alias
+	_ = v_tunable
+	v_alias = coreGet(v_component, "alias_of", nil)
+	v_is_alias = _core_is_not_none(v_alias)
+	v_tunable = _core_not(v_is_alias)
+	return v_tunable, nil
+}
+
 func _regex_validate_names(args ...Value) (Value, error) {
 	axirCoverageMark("_regex_validate_names")
 	var v_n Value
@@ -72226,6 +72235,38 @@ func _regex_validate_names(args ...Value) (Value, error) {
 		}
 	}
 	return nil, nil
+}
+
+func _optimization_actor_stage_instruction(args ...Value) (Value, error) {
+	axirCoverageMark("_optimization_actor_stage_instruction")
+	var v_component Value
+	var v_distiller Value
+	var v_executor Value
+	var v_id Value
+	var v_match Value
+	var v_own_root Value
+	var v_root Value
+	var v_stage Value
+	var v_tunable Value
+	if len(args) > 0 { v_component = args[0] }
+	_ = v_component
+	_ = v_distiller
+	_ = v_executor
+	_ = v_id
+	_ = v_match
+	_ = v_own_root
+	_ = v_root
+	_ = v_stage
+	_ = v_tunable
+	v_id = coreGet(v_component, "id", "")
+	v_distiller = _core_eq(v_id, "ctx.root::instruction")
+	v_executor = _core_eq(v_id, "task.root::instruction")
+	v_stage = _core_or(v_distiller, v_executor)
+	v_root = _core_eq(v_id, "root::instruction")
+	{ v, err := _optimization_component_tunable(v_component); if err != nil { return nil, err }; v_tunable = v }
+	v_own_root = _core_and(v_root, v_tunable)
+	v_match = _core_or(v_stage, v_own_root)
+	return v_match, nil
 }
 
 func _regex_id_start_ranges(args ...Value) (Value, error) {
@@ -77899,7 +77940,7 @@ func _agent_factory(args ...Value) (Value, error) {
 		{ v, err := _render_rlm_responder_description(v_state, v_options); if err != nil { return nil, err }; v_responder_description = v }
 		if err := coreSet(v_state, "responder_description", v_responder_description); err != nil { return nil, err }
 		{ v, err := _render_rlm_distiller_description(v_state, v_options); if err != nil { return nil, err }; v_distiller_description = v }
-		if err := coreSet(v_state, "distiller_description", v_distiller_description); err != nil { return nil, err }
+		if err := coreSet(v_state, "distiller_description_base", v_distiller_description); err != nil { return nil, err }
 	} else {
 	// empty
 	}
@@ -77921,7 +77962,7 @@ func _agent_factory(args ...Value) (Value, error) {
 	if err := coreSet(v_state, "distiller_signature", v_distiller_signature); err != nil { return nil, err }
 	v_executor_signature = coreGet(v_actor_signatures, "executor", nil)
 	if err := coreSet(v_state, "executor_signature", v_executor_signature); err != nil { return nil, err }
-	if _, err := _agent_refresh_actor_instruction(v_state); err != nil { return nil, err }
+	if _, err := _agent_refresh_stage_instructions(v_state); err != nil { return nil, err }
 	return v_state, nil
 }
 
@@ -89215,8 +89256,6 @@ func _agent_get_optimizable_components(args ...Value) (Value, error) {
 	var v_components Value
 	var v_empty_map Value
 	var v_id Value
-	var v_instruction Value
-	var v_instruction_component Value
 	var v_is_actor_instruction Value
 	var v_is_dead_instruction Value
 	var v_is_instruction Value
@@ -89226,6 +89265,8 @@ func _agent_get_optimizable_components(args ...Value) (Value, error) {
 	var v_policy_component Value
 	var v_runtime Value
 	var v_runtime_component Value
+	var v_stage_instruction_component Value
+	var v_stage_instruction_components Value
 	if len(args) > 0 { v_state = args[0] }
 	_ = v_state
 	if len(args) > 1 { v_child_components = args[1] }
@@ -89234,8 +89275,6 @@ func _agent_get_optimizable_components(args ...Value) (Value, error) {
 	_ = v_components
 	_ = v_empty_map
 	_ = v_id
-	_ = v_instruction
-	_ = v_instruction_component
 	_ = v_is_actor_instruction
 	_ = v_is_dead_instruction
 	_ = v_is_instruction
@@ -89245,6 +89284,8 @@ func _agent_get_optimizable_components(args ...Value) (Value, error) {
 	_ = v_policy_component
 	_ = v_runtime
 	_ = v_runtime_component
+	_ = v_stage_instruction_component
+	_ = v_stage_instruction_components
 	v_components = MutableArray()
 	for _, v_component = range coreIter(v_child_components) {
 		v_id = coreGet(v_component, "id", "")
@@ -89259,16 +89300,10 @@ func _agent_get_optimizable_components(args ...Value) (Value, error) {
 		// empty
 		}
 	}
-	v_instruction_component = Object()
-	if err := coreSet(v_instruction_component, "id", "root::instruction"); err != nil { return nil, err }
-	if err := coreSet(v_instruction_component, "owner", "root"); err != nil { return nil, err }
-	if err := coreSet(v_instruction_component, "kind", "instruction"); err != nil { return nil, err }
-	v_instruction = coreGet(v_state, "stage_instruction", "")
-	if err := coreSet(v_instruction_component, "current", v_instruction); err != nil { return nil, err }
-	if err := coreSet(v_instruction_component, "description", "High-level instruction rendered at the top of the actor definition; survives stage rebuilds."); err != nil { return nil, err }
-	if err := coreSet(v_instruction_component, "constraints", "Keep this as a concise standing strategy or rule."); err != nil { return nil, err }
-	if err := coreSet(v_instruction_component, "format", "text"); err != nil { return nil, err }
-	v_components = coreAppend(v_components, v_instruction_component)
+	{ v, err := _agent_stage_instruction_components(v_state); if err != nil { return nil, err }; v_stage_instruction_components = v }
+	for _, v_stage_instruction_component = range coreIter(v_stage_instruction_components) {
+		v_components = coreAppend(v_components, v_stage_instruction_component)
+	}
 	v_runtime_component = Object()
 	if err := coreSet(v_runtime_component, "id", "root.agent.runtime"); err != nil { return nil, err }
 	if err := coreSet(v_runtime_component, "owner", "root.agent"); err != nil { return nil, err }
@@ -89296,10 +89331,8 @@ func _agent_apply_optimized_components(args ...Value) (Value, error) {
 	var v_state Value
 	var v_component_map Value
 	var v_composed Value
-	var v_has_instruction Value
 	var v_has_policy Value
 	var v_has_runtime Value
-	var v_instruction Value
 	var v_metadata Value
 	var v_policy Value
 	var v_runtime Value
@@ -89308,20 +89341,12 @@ func _agent_apply_optimized_components(args ...Value) (Value, error) {
 	if len(args) > 1 { v_component_map = args[1] }
 	_ = v_component_map
 	_ = v_composed
-	_ = v_has_instruction
 	_ = v_has_policy
 	_ = v_has_runtime
-	_ = v_instruction
 	_ = v_metadata
 	_ = v_policy
 	_ = v_runtime
-	v_has_instruction = _core_map_contains(v_component_map, "root::instruction")
-	if coreTruthy(v_has_instruction) {
-		v_instruction = coreGet(v_component_map, "root::instruction", "")
-		if _, err := _agent_set_instruction(v_state, v_instruction); err != nil { return nil, err }
-	} else {
-	// empty
-	}
+	if _, err := _agent_apply_stage_instruction_components(v_state, v_component_map); err != nil { return nil, err }
 	v_has_runtime = _core_map_contains(v_component_map, "root.agent.runtime")
 	if coreTruthy(v_has_runtime) {
 		v_runtime = coreGet(v_component_map, "root.agent.runtime", nil)
@@ -90661,14 +90686,14 @@ func _agent_runtime_execution_options(args ...Value) (Value, error) {
 	if coreTruthy(v_observation_boundaries) {
 		{ v, err := _agent_runtime_callable_names(v_state); if err != nil { return nil, err }; v_agent_callables = v }
 		if err := coreSet(v_runtime_options, "agentCallables", v_agent_callables); err != nil { return nil, err }
+		v_context_policy = coreGet(v_state, "context_policy", v_empty_map)
+		v_configured_chars = coreGet(v_context_policy, "maxRuntimeChars", 12000)
+		v_actor_context = coreGet(v_state, "last_actor_context", v_empty_map)
+		v_output_chars = coreGet(v_actor_context, "dynamicRuntimeChars", v_configured_chars)
+		if err := coreSet(v_runtime_options, "observationChars", v_output_chars); err != nil { return nil, err }
 	} else {
 	// empty
 	}
-	v_context_policy = coreGet(v_state, "context_policy", v_empty_map)
-	v_configured_chars = coreGet(v_context_policy, "maxRuntimeChars", 12000)
-	v_actor_context = coreGet(v_state, "last_actor_context", v_empty_map)
-	v_output_chars = coreGet(v_actor_context, "dynamicRuntimeChars", v_configured_chars)
-	if err := coreSet(v_runtime_options, "observationChars", v_output_chars); err != nil { return nil, err }
 	_core_map_delete(v_runtime_options, "runtime")
 	_core_map_delete(v_runtime_options, "executionContext")
 	_core_map_delete(v_runtime_options, "inheritedExecutionContext")
@@ -97680,7 +97705,7 @@ func _agent_forward_impl(args ...Value) (Value, error) {
 	v_responder_output = Object()
 	{
 		__flow, __err := func() (coreFlow, error) {
-			{ v, err := _agent_controlled_stage_forward(v_responder, v_client, v_responder_values, v_responder_options); if err != nil { return coreFlow{}, err }; v_responder_output = v }
+			{ v, err := _agent_responder_stage_forward(v_responder, v_client, v_responder_values, v_responder_options); if err != nil { return coreFlow{}, err }; v_responder_output = v }
 			return coreFlow{}, nil
 		}()
 		if __err == nil && __flow.kind == coreFlowReturn { return __flow.value, nil }
@@ -97820,9 +97845,9 @@ func _agent_apply_run_context(args ...Value) (Value, error) {
 		{ v, err := _render_rlm_distiller_description(v_state, v_options); if err != nil { return nil, err }; v_distiller = v }
 		{ v, err := _render_rlm_responder_description(v_state, v_options); if err != nil { return nil, err }; v_responder = v }
 		if err := coreSet(v_state, "executor_description_base", v_executor); err != nil { return nil, err }
-		if err := coreSet(v_state, "distiller_description", v_distiller); err != nil { return nil, err }
+		if err := coreSet(v_state, "distiller_description_base", v_distiller); err != nil { return nil, err }
 		if err := coreSet(v_state, "responder_description", v_responder); err != nil { return nil, err }
-		if _, err := _agent_refresh_actor_instruction(v_state); err != nil { return nil, err }
+		if _, err := _agent_refresh_stage_instructions(v_state); err != nil { return nil, err }
 	} else {
 	// empty
 	}
@@ -99653,6 +99678,7 @@ func _agent_stream_citation_delta(args ...Value) (Value, error) {
 	_ = v_stripped_delta
 	_ = v_surface
 	_ = v_version
+	{ v, err := _agent_stream_retry_version(v_state, v_envelope); if err != nil { return nil, err }; v_envelope = v }
 	v_empty_map = Object()
 	v_citations = coreGet(v_state, "citations", v_empty_map)
 	v_enabled = coreGet(v_citations, "enabled", false)
@@ -99875,7 +99901,7 @@ func _agent_streaming_forward_impl(args ...Value) (Value, error) {
 	v_responder_output = Object()
 	{
 		__flow, __err := func() (coreFlow, error) {
-			{ v, err := _agent_controlled_stage_streaming_forward(v_responder, v_state, v_client, v_responder_values, v_responder_options, v_sink); if err != nil { return coreFlow{}, err }; v_responder_output = v }
+			{ v, err := _agent_responder_stage_streaming_forward(v_responder, v_state, v_client, v_responder_values, v_responder_options, v_sink); if err != nil { return coreFlow{}, err }; v_responder_output = v }
 			return coreFlow{}, nil
 		}()
 		if __err == nil && __flow.kind == coreFlowReturn { return __flow.value, nil }
@@ -100330,7 +100356,7 @@ func _agent_stage_mode_fields(args ...Value) (Value, error) {
 	v_keys = coreAppend(v_keys, "runtime_contract")
 	v_keys = coreAppend(v_keys, "distiller_signature")
 	v_keys = coreAppend(v_keys, "executor_signature")
-	v_keys = coreAppend(v_keys, "distiller_description")
+	v_keys = coreAppend(v_keys, "distiller_description_base")
 	v_keys = coreAppend(v_keys, "executor_description_base")
 	v_keys = coreAppend(v_keys, "responder_description")
 	v_fields = Object()
@@ -100414,7 +100440,7 @@ func _agent_runtime_stage_fields(args ...Value) (Value, error) {
 	if err := coreSet(v_fields, "runtime_contract", v_contract); err != nil { return nil, err }
 	if err := coreSet(v_fields, "distiller_signature", v_distiller_signature); err != nil { return nil, err }
 	if err := coreSet(v_fields, "executor_signature", v_executor_signature); err != nil { return nil, err }
-	if err := coreSet(v_fields, "distiller_description", v_distiller_description); err != nil { return nil, err }
+	if err := coreSet(v_fields, "distiller_description_base", v_distiller_description); err != nil { return nil, err }
 	if err := coreSet(v_fields, "executor_description_base", v_executor_description); err != nil { return nil, err }
 	if err := coreSet(v_fields, "responder_description", v_responder_description); err != nil { return nil, err }
 	return v_fields, nil
@@ -100554,7 +100580,7 @@ func _agent_use_stage_mode(args ...Value) (Value, error) {
 		if err := coreSet(v_state, "stage_mode", v_mode); err != nil { return nil, err }
 		{ v, err := _build_agent_actor_prompt_policy(v_state); if err != nil { return nil, err }; v_prompt_policy = v }
 		if err := coreSet(v_state, "actor_prompt_policy", v_prompt_policy); err != nil { return nil, err }
-		if _, err := _agent_refresh_actor_instruction(v_state); err != nil { return nil, err }
+		if _, err := _agent_refresh_stage_instructions(v_state); err != nil { return nil, err }
 	} else {
 	// empty
 	}
@@ -105399,6 +105425,386 @@ func _agent_actor_stage_forward(args ...Value) (Value, error) {
 		v_attempt = _core_add(v_attempt, 1)
 	}
 	return v_output, nil
+}
+
+func _agent_compose_distiller_description(args ...Value) (Value, error) {
+	axirCoverageMark("_agent_compose_distiller_description")
+	var v_state Value
+	var v_base Value
+	var v_base_is_string Value
+	var v_base_trimmed Value
+	var v_composed Value
+	var v_has_base Value
+	var v_has_instruction Value
+	var v_has_text Value
+	var v_instruction Value
+	var v_instruction_raw Value
+	if len(args) > 0 { v_state = args[0] }
+	_ = v_state
+	_ = v_base
+	_ = v_base_is_string
+	_ = v_base_trimmed
+	_ = v_composed
+	_ = v_has_base
+	_ = v_has_instruction
+	_ = v_has_text
+	_ = v_instruction
+	_ = v_instruction_raw
+	v_instruction_raw = coreGet(v_state, "distiller_stage_instruction", "")
+	v_instruction = coreStringTrim(v_instruction_raw)
+	v_has_instruction = _core_ne(v_instruction, "")
+	v_has_base = _core_map_contains(v_state, "distiller_description_base")
+	v_base = coreGet(v_state, "distiller_description_base", nil)
+	if coreTruthy(v_has_instruction) {
+	// empty
+	} else {
+		if coreTruthy(v_has_base) {
+			if err := coreSet(v_state, "distiller_description", v_base); err != nil { return nil, err }
+		} else {
+		// empty
+		}
+		return v_base, nil
+	}
+	v_composed = v_instruction
+	v_base_is_string = coreTypeIs(v_base, "string")
+	if coreTruthy(v_base_is_string) {
+		v_base_trimmed = coreStringTrim(v_base)
+		v_has_text = _core_ne(v_base_trimmed, "")
+		if coreTruthy(v_has_text) {
+			v_composed = _core_string_format("{}\n\n{}", v_instruction, v_base_trimmed)
+		} else {
+		// empty
+		}
+	} else {
+	// empty
+	}
+	if err := coreSet(v_state, "distiller_description", v_composed); err != nil { return nil, err }
+	return v_composed, nil
+}
+
+func _agent_refresh_stage_instructions(args ...Value) (Value, error) {
+	axirCoverageMark("_agent_refresh_stage_instructions")
+	var v_state Value
+	var v_composed Value
+	if len(args) > 0 { v_state = args[0] }
+	_ = v_state
+	_ = v_composed
+	{ v, err := _agent_refresh_actor_instruction(v_state); if err != nil { return nil, err }; v_composed = v }
+	if _, err := _agent_compose_distiller_description(v_state); err != nil { return nil, err }
+	return v_composed, nil
+}
+
+func _agent_stage_instruction_components(args ...Value) (Value, error) {
+	axirCoverageMark("_agent_stage_instruction_components")
+	var v_state Value
+	var v_components Value
+	var v_distiller_component Value
+	var v_distiller_instruction Value
+	var v_executor_component Value
+	var v_executor_instruction Value
+	var v_legacy_component Value
+	if len(args) > 0 { v_state = args[0] }
+	_ = v_state
+	_ = v_components
+	_ = v_distiller_component
+	_ = v_distiller_instruction
+	_ = v_executor_component
+	_ = v_executor_instruction
+	_ = v_legacy_component
+	v_components = MutableArray()
+	v_distiller_component = Object()
+	if err := coreSet(v_distiller_component, "id", "ctx.root::instruction"); err != nil { return nil, err }
+	if err := coreSet(v_distiller_component, "owner", "ctx.root"); err != nil { return nil, err }
+	if err := coreSet(v_distiller_component, "kind", "instruction"); err != nil { return nil, err }
+	v_distiller_instruction = coreGet(v_state, "distiller_stage_instruction", "")
+	if err := coreSet(v_distiller_component, "current", v_distiller_instruction); err != nil { return nil, err }
+	if err := coreSet(v_distiller_component, "description", "High-level instruction rendered at the top of the distiller's actor definition; survives stage rebuilds."); err != nil { return nil, err }
+	if err := coreSet(v_distiller_component, "constraints", "Keep this as a concise standing strategy or rule."); err != nil { return nil, err }
+	if err := coreSet(v_distiller_component, "format", "text"); err != nil { return nil, err }
+	v_components = coreAppend(v_components, v_distiller_component)
+	v_executor_instruction = coreGet(v_state, "stage_instruction", "")
+	v_executor_component = Object()
+	if err := coreSet(v_executor_component, "id", "task.root::instruction"); err != nil { return nil, err }
+	if err := coreSet(v_executor_component, "owner", "task.root"); err != nil { return nil, err }
+	if err := coreSet(v_executor_component, "kind", "instruction"); err != nil { return nil, err }
+	if err := coreSet(v_executor_component, "current", v_executor_instruction); err != nil { return nil, err }
+	if err := coreSet(v_executor_component, "description", "High-level instruction rendered at the top of the executor's actor definition; survives stage rebuilds."); err != nil { return nil, err }
+	if err := coreSet(v_executor_component, "constraints", "Keep this as a concise standing strategy or rule."); err != nil { return nil, err }
+	if err := coreSet(v_executor_component, "format", "text"); err != nil { return nil, err }
+	v_components = coreAppend(v_components, v_executor_component)
+	v_legacy_component = Object()
+	if err := coreSet(v_legacy_component, "id", "root::instruction"); err != nil { return nil, err }
+	if err := coreSet(v_legacy_component, "owner", "root"); err != nil { return nil, err }
+	if err := coreSet(v_legacy_component, "kind", "instruction"); err != nil { return nil, err }
+	if err := coreSet(v_legacy_component, "current", v_executor_instruction); err != nil { return nil, err }
+	if err := coreSet(v_legacy_component, "description", "Earlier key for task.root::instruction, the executor's instruction. Applying it changes only the executor."); err != nil { return nil, err }
+	if err := coreSet(v_legacy_component, "constraints", "Keep this as a concise standing strategy or rule."); err != nil { return nil, err }
+	if err := coreSet(v_legacy_component, "format", "text"); err != nil { return nil, err }
+	if err := coreSet(v_legacy_component, "alias_of", "task.root::instruction"); err != nil { return nil, err }
+	v_components = coreAppend(v_components, v_legacy_component)
+	return v_components, nil
+}
+
+func _agent_apply_stage_instruction_components(args ...Value) (Value, error) {
+	axirCoverageMark("_agent_apply_stage_instruction_components")
+	var v_state Value
+	var v_component_map Value
+	var v_distiller_instruction Value
+	var v_distiller_raw Value
+	var v_executor_instruction Value
+	var v_has_distiller Value
+	var v_has_executor Value
+	var v_has_legacy Value
+	var v_legacy_instruction Value
+	if len(args) > 0 { v_state = args[0] }
+	_ = v_state
+	if len(args) > 1 { v_component_map = args[1] }
+	_ = v_component_map
+	_ = v_distiller_instruction
+	_ = v_distiller_raw
+	_ = v_executor_instruction
+	_ = v_has_distiller
+	_ = v_has_executor
+	_ = v_has_legacy
+	_ = v_legacy_instruction
+	v_has_legacy = _core_map_contains(v_component_map, "root::instruction")
+	if coreTruthy(v_has_legacy) {
+		v_legacy_instruction = coreGet(v_component_map, "root::instruction", "")
+		if _, err := _agent_set_instruction(v_state, v_legacy_instruction); err != nil { return nil, err }
+	} else {
+	// empty
+	}
+	v_has_executor = _core_map_contains(v_component_map, "task.root::instruction")
+	if coreTruthy(v_has_executor) {
+		v_executor_instruction = coreGet(v_component_map, "task.root::instruction", "")
+		if _, err := _agent_set_instruction(v_state, v_executor_instruction); err != nil { return nil, err }
+	} else {
+	// empty
+	}
+	v_has_distiller = _core_map_contains(v_component_map, "ctx.root::instruction")
+	if coreTruthy(v_has_distiller) {
+		v_distiller_raw = coreGet(v_component_map, "ctx.root::instruction", "")
+		v_distiller_instruction = coreStringTrim(v_distiller_raw)
+		if err := coreSet(v_state, "distiller_stage_instruction", v_distiller_instruction); err != nil { return nil, err }
+		if _, err := _agent_compose_distiller_description(v_state); err != nil { return nil, err }
+	} else {
+	// empty
+	}
+	return true, nil
+}
+
+func _agent_responder_stage_forward(args ...Value) (Value, error) {
+	axirCoverageMark("_agent_responder_stage_forward")
+	var v_stage Value
+	var v_client Value
+	var v_values Value
+	var v_options Value
+	var v_answered Value
+	var v_attempt Value
+	var v_cut_off Value
+	var v_output Value
+	var v_reply Value
+	var v_reply_error Value
+	var v_retries_spent Value
+	if len(args) > 0 { v_stage = args[0] }
+	_ = v_stage
+	if len(args) > 1 { v_client = args[1] }
+	_ = v_client
+	if len(args) > 2 { v_values = args[2] }
+	_ = v_values
+	if len(args) > 3 { v_options = args[3] }
+	_ = v_options
+	_ = v_answered
+	_ = v_attempt
+	_ = v_cut_off
+	_ = v_output
+	_ = v_reply
+	_ = v_reply_error
+	_ = v_retries_spent
+	v_output = _core_none()
+	v_attempt = 0
+	for {
+		v_answered = false
+		{
+			__flow, __err := func() (coreFlow, error) {
+				{ v, err := _agent_controlled_stage_forward(v_stage, v_client, v_values, v_options); if err != nil { return coreFlow{}, err }; v_reply = v }
+				v_output = v_reply
+				v_answered = true
+				return coreFlow{}, nil
+			}()
+			if __err == nil && __flow.kind == coreFlowReturn { return __flow.value, nil }
+			if __err != nil {
+				v_reply_error = errorValue(__err)
+				v_retries_spent = _core_gte(v_attempt, 3)
+				if coreTruthy(v_retries_spent) {
+					return nil, asError(v_reply_error)
+				} else {
+				// empty
+				}
+				{ v, err := _agent_is_cut_off_reply_error(v_reply_error); if err != nil { return nil, err }; v_cut_off = v }
+				if coreTruthy(v_cut_off) {
+				// empty
+				} else {
+					return nil, asError(v_reply_error)
+				}
+			}
+		}
+		if coreTruthy(v_answered) {
+			break
+		} else {
+		// empty
+		}
+		v_attempt = _core_add(v_attempt, 1)
+	}
+	return v_output, nil
+}
+
+func _agent_responder_stage_streaming_forward(args ...Value) (Value, error) {
+	axirCoverageMark("_agent_responder_stage_streaming_forward")
+	var v_stage Value
+	var v_state Value
+	var v_client Value
+	var v_values Value
+	var v_options Value
+	var v_sink Value
+	var v_answered Value
+	var v_attempt Value
+	var v_cut_off Value
+	var v_last_version Value
+	var v_next_offset Value
+	var v_output Value
+	var v_reply Value
+	var v_reply_error Value
+	var v_retries_spent Value
+	if len(args) > 0 { v_stage = args[0] }
+	_ = v_stage
+	if len(args) > 1 { v_state = args[1] }
+	_ = v_state
+	if len(args) > 2 { v_client = args[2] }
+	_ = v_client
+	if len(args) > 3 { v_values = args[3] }
+	_ = v_values
+	if len(args) > 4 { v_options = args[4] }
+	_ = v_options
+	if len(args) > 5 { v_sink = args[5] }
+	_ = v_sink
+	_ = v_answered
+	_ = v_attempt
+	_ = v_cut_off
+	_ = v_last_version
+	_ = v_next_offset
+	_ = v_output
+	_ = v_reply
+	_ = v_reply_error
+	_ = v_retries_spent
+	if err := coreSet(v_state, "stream_version_offset", 0); err != nil { return nil, err }
+	if err := coreSet(v_state, "stream_last_version", -1); err != nil { return nil, err }
+	v_output = _core_none()
+	v_attempt = 0
+	for {
+		v_answered = false
+		{
+			__flow, __err := func() (coreFlow, error) {
+				{ v, err := _agent_controlled_stage_streaming_forward(v_stage, v_state, v_client, v_values, v_options, v_sink); if err != nil { return coreFlow{}, err }; v_reply = v }
+				v_output = v_reply
+				v_answered = true
+				return coreFlow{}, nil
+			}()
+			if __err == nil && __flow.kind == coreFlowReturn { return __flow.value, nil }
+			if __err != nil {
+				v_reply_error = errorValue(__err)
+				v_retries_spent = _core_gte(v_attempt, 3)
+				if coreTruthy(v_retries_spent) {
+					return nil, asError(v_reply_error)
+				} else {
+				// empty
+				}
+				{ v, err := _agent_is_cut_off_reply_error(v_reply_error); if err != nil { return nil, err }; v_cut_off = v }
+				if coreTruthy(v_cut_off) {
+				// empty
+				} else {
+					return nil, asError(v_reply_error)
+				}
+				v_last_version = coreGet(v_state, "stream_last_version", -1)
+				v_next_offset = _core_add(v_last_version, 1)
+				if err := coreSet(v_state, "stream_version_offset", v_next_offset); err != nil { return nil, err }
+			}
+		}
+		if coreTruthy(v_answered) {
+			break
+		} else {
+		// empty
+		}
+		v_attempt = _core_add(v_attempt, 1)
+	}
+	if err := coreSet(v_state, "stream_version_offset", 0); err != nil { return nil, err }
+	return v_output, nil
+}
+
+func _agent_stream_retry_version(args ...Value) (Value, error) {
+	axirCoverageMark("_agent_stream_retry_version")
+	var v_state Value
+	var v_envelope Value
+	var v_envelope_is_map Value
+	var v_last Value
+	var v_newer Value
+	var v_not_map Value
+	var v_not_number Value
+	var v_offset Value
+	var v_out Value
+	var v_shifted Value
+	var v_unshifted Value
+	var v_version Value
+	var v_version_is_number Value
+	if len(args) > 0 { v_state = args[0] }
+	_ = v_state
+	if len(args) > 1 { v_envelope = args[1] }
+	_ = v_envelope
+	_ = v_envelope_is_map
+	_ = v_last
+	_ = v_newer
+	_ = v_not_map
+	_ = v_not_number
+	_ = v_offset
+	_ = v_out
+	_ = v_shifted
+	_ = v_unshifted
+	_ = v_version
+	_ = v_version_is_number
+	v_envelope_is_map = coreTypeIs(v_envelope, "object")
+	v_not_map = _core_not(v_envelope_is_map)
+	if coreTruthy(v_not_map) {
+		return v_envelope, nil
+	} else {
+	// empty
+	}
+	v_version = coreGet(v_envelope, "version", nil)
+	v_version_is_number = coreTypeIs(v_version, "number")
+	v_not_number = _core_not(v_version_is_number)
+	if coreTruthy(v_not_number) {
+		return v_envelope, nil
+	} else {
+	// empty
+	}
+	v_offset = coreGet(v_state, "stream_version_offset", 0)
+	v_shifted = _core_add(v_version, v_offset)
+	v_last = coreGet(v_state, "stream_last_version", -1)
+	v_newer = _core_gt(v_shifted, v_last)
+	if coreTruthy(v_newer) {
+		if err := coreSet(v_state, "stream_last_version", v_shifted); err != nil { return nil, err }
+	} else {
+	// empty
+	}
+	v_unshifted = _core_eq(v_offset, 0)
+	if coreTruthy(v_unshifted) {
+		return v_envelope, nil
+	} else {
+	// empty
+	}
+	v_out = Object()
+	v_out = _core_map_merge(v_out, v_envelope)
+	if err := coreSet(v_out, "version", v_shifted); err != nil { return nil, err }
+	return v_out, nil
 }
 
 func _flow_factory(args ...Value) (Value, error) {
@@ -121371,6 +121777,13 @@ func (a *AxAgent) ApplyOptimizedComponents(m map[string]Value) {
 	composed := mustCore(_agent_apply_optimized_components(a.State, m))
 	a.Options = asMap(coreGet(a.State, "options", a.Options))
 	a.setStageInstruction(a.Executor, display(composed))
+	if _, ok := m["ctx.root::instruction"]; ok {
+		distillerDescription := coreGet(a.State, "distiller_description", "")
+		if distillerDescription == nil {
+			distillerDescription = ""
+		}
+		a.setStageInstruction(a.Distiller, display(distillerDescription))
+	}
 }
 func (a *AxAgent) ApplyOptimization(artifact Value) {
 	components := a.GetOptimizableComponents()
@@ -131515,6 +131928,18 @@ func runConformanceAgentRuntimeSession(fixture map[string]Value) {
 		}
 		assertSubset(runtime.ExecuteOptions[len(runtime.ExecuteOptions)-1], expected, "runtime execute options")
 	}
+	if expected := coreGet(fixture, "expected_absent_execute_options", nil); expected != nil {
+		if len(runtime.ExecuteOptions) == 0 {
+			panic(AxError{Category: "fixture", Message: "expected at least one runtime execute request"})
+		}
+		for _, options := range runtime.ExecuteOptions {
+			for _, raw := range asSlice(expected) {
+				if _, ok := asMap(options)[display(raw)]; ok {
+					panic(AxError{Category: "fixture", Message: "runtime execute options unexpectedly contained " + display(raw)})
+				}
+			}
+		}
+	}
 	if expected := coreGet(fixture, "expected_runtime_inspection", nil); expected != nil {
 		assertEqual(coreGet(exported, "runtime_inspection", nil), expected, "runtime inspection")
 	}
@@ -133013,7 +133438,7 @@ func extractQuotedSuffix(s string) (Value, error) {
 
 func _core_type_is_json(value Value) Value { return true }
 
-func Version() string { return "25.4.16" }
+func Version() string { return "25.4.17" }
 
 // NovelF1Score scores novel token overlap after excluding history and stopwords.
 // Set returnRecall to return recall instead of the harmonic F1 score.

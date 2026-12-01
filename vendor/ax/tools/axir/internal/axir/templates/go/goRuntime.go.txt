@@ -8862,6 +8862,13 @@ func (a *AxAgent) ApplyOptimizedComponents(m map[string]Value) {
 	composed := mustCore(_agent_apply_optimized_components(a.State, m))
 	a.Options = asMap(coreGet(a.State, "options", a.Options))
 	a.setStageInstruction(a.Executor, display(composed))
+	if _, ok := m["ctx.root::instruction"]; ok {
+		distillerDescription := coreGet(a.State, "distiller_description", "")
+		if distillerDescription == nil {
+			distillerDescription = ""
+		}
+		a.setStageInstruction(a.Distiller, display(distillerDescription))
+	}
 }
 func (a *AxAgent) ApplyOptimization(artifact Value) {
 	components := a.GetOptimizableComponents()
@@ -19005,6 +19012,18 @@ func runConformanceAgentRuntimeSession(fixture map[string]Value) {
 			panic(AxError{Category: "fixture", Message: "expected at least one runtime execute request"})
 		}
 		assertSubset(runtime.ExecuteOptions[len(runtime.ExecuteOptions)-1], expected, "runtime execute options")
+	}
+	if expected := coreGet(fixture, "expected_absent_execute_options", nil); expected != nil {
+		if len(runtime.ExecuteOptions) == 0 {
+			panic(AxError{Category: "fixture", Message: "expected at least one runtime execute request"})
+		}
+		for _, options := range runtime.ExecuteOptions {
+			for _, raw := range asSlice(expected) {
+				if _, ok := asMap(options)[display(raw)]; ok {
+					panic(AxError{Category: "fixture", Message: "runtime execute options unexpectedly contained " + display(raw)})
+				}
+			}
+		}
 	}
 	if expected := coreGet(fixture, "expected_runtime_inspection", nil); expected != nil {
 		assertEqual(coreGet(exported, "runtime_inspection", nil), expected, "runtime inspection")

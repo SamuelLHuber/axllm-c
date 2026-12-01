@@ -18105,6 +18105,17 @@ final class Core {
         name = function_id_camel;
       }
       Object result_value = Core.get(message, "result", null);
+      Object content_parts = Core._tool_result_content_impl(message);
+      Object content_count = Core.len(content_parts);
+      Object has_content = Core.gt(content_count, 0);
+      if (Core.truthy(has_content)) {
+        Object alternatives = new java.util.ArrayList<Object>();
+        for (Object content_part : Core.iter(content_parts)) {
+          Object alternative = Core._tool_result_part_text_impl(content_part);
+          Core.append(alternatives, alternative);
+        }
+        result_value = Core.stringJoin("\n", alternatives);
+      }
       Object response = new java.util.LinkedHashMap<String, Object>();
       Core.set(response, "result", result_value);
       Object function_response = new java.util.LinkedHashMap<String, Object>();
@@ -18115,34 +18126,16 @@ final class Core {
       Core.set(part, "functionResponse", function_response);
       Object parts = new java.util.ArrayList<Object>();
       Object extra_parts = new java.util.ArrayList<Object>();
-      Object empty_content = new java.util.ArrayList<Object>();
-      Object content_parts = Core.get(message, "content", empty_content);
       Object media = new java.util.ArrayList<Object>();
       Object refs = new java.util.ArrayList<Object>();
       Object media_index = 1;
       for (Object content_part : Core.iter(content_parts)) {
         Object content_type = Core.get(content_part, "type", "text");
+        Object is_text = Core.eq(content_type, "text");
         Object is_url = Core.eq(content_type, "url");
-        if (Core.truthy(is_url)) {
-          Object descriptions = new java.util.ArrayList<Object>();
-          Object metadata_keys = new java.util.ArrayList<Object>();
-          Core.append(metadata_keys, "title");
-          Core.append(metadata_keys, "description");
-          Core.append(metadata_keys, "url");
-          for (Object key : Core.iter(metadata_keys)) {
-            Object value = Core.get(content_part, key, null);
-            Object has_value = Core.truthyValue(value);
-            if (Core.truthy(has_value)) {
-              Core.append(descriptions, value);
-            }
-          }
-          Object url_description = Core.stringJoin("\n", descriptions);
-          Object text = Core.get(content_part, "cachedContent", url_description);
-          Object mapped = new java.util.LinkedHashMap<String, Object>();
-          Core.set(mapped, "text", text);
-          Core.append(extra_parts, mapped);
-        }
-        if (!Core.truthy(is_url)) {
+        Object is_text_like = Core.or(is_text, is_url);
+        Object is_media_part = Core.not(is_text_like);
+        if (Core.truthy(is_media_part)) {
           Object mapped = Core._gemini_content_part_impl(content_part);
           Object inline = Core.get(mapped, "inlineData", null);
           Object file = Core.get(mapped, "fileData", null);
@@ -27035,7 +27028,7 @@ final class Core {
       Object kind = Core.get(component, "kind", "");
       Object include = Boolean.FALSE;
       if (Core.truthy(is_all)) {
-        include = Boolean.TRUE;
+        include = Core._optimization_component_tunable(component);
       }
       if (Core.truthy(is_list)) {
         Object listed = Core.contains(target, id);
@@ -27047,7 +27040,7 @@ final class Core {
         Object actor_match = Core.stringEndsWith(id, ".actor");
         Object actor_component_match = Core.contains(id, ".actor::");
         Object actor_any_match = Core.or(actor_match, actor_component_match);
-        Object stage_instruction_match = Core.eq(id, "root::instruction");
+        Object stage_instruction_match = Core._optimization_actor_stage_instruction(component);
         actor_any_match = Core.or(actor_any_match, stage_instruction_match);
         if (Core.truthy(actor_any_match)) {
           include = Boolean.TRUE;
@@ -34653,6 +34646,14 @@ final class Core {
     return iso;
   }
 
+  static Object _optimization_component_tunable(Object component) {
+    axirCoverageMark("_optimization_component_tunable");
+    Object alias = Core.get(component, "alias_of", null);
+    Object is_alias = Core.isNotNone(alias);
+    Object tunable = Core.not(is_alias);
+    return tunable;
+  }
+
   static Object _regex_validate_names(Object n, Object path, Object seen, Object counter) {
     axirCoverageMark("_regex_validate_names");
     Object branch = Core.none();
@@ -34755,6 +34756,19 @@ final class Core {
       }
     }
     return null;
+  }
+
+  static Object _optimization_actor_stage_instruction(Object component) {
+    axirCoverageMark("_optimization_actor_stage_instruction");
+    Object id = Core.get(component, "id", "");
+    Object distiller = Core.eq(id, "ctx.root::instruction");
+    Object executor = Core.eq(id, "task.root::instruction");
+    Object stage = Core.or(distiller, executor);
+    Object root = Core.eq(id, "root::instruction");
+    Object tunable = Core._optimization_component_tunable(component);
+    Object own_root = Core.and(root, tunable);
+    Object match = Core.or(stage, own_root);
+    return match;
   }
 
   static Object _regex_id_start_ranges() {
@@ -37294,7 +37308,7 @@ final class Core {
       Object responder_description = Core._render_rlm_responder_description(state, options);
       Core.set(state, "responder_description", responder_description);
       Object distiller_description = Core._render_rlm_distiller_description(state, options);
-      Core.set(state, "distiller_description", distiller_description);
+      Core.set(state, "distiller_description_base", distiller_description);
     }
     Object executor_description_base = Core.get(state, "executor_description", "");
     Core.set(state, "executor_description_base", executor_description_base);
@@ -37315,7 +37329,7 @@ final class Core {
     Core.set(state, "distiller_signature", distiller_signature);
     Object executor_signature = Core.get(actor_signatures, "executor", null);
     Core.set(state, "executor_signature", executor_signature);
-    Core._agent_refresh_actor_instruction(state);
+    Core._agent_refresh_stage_instructions(state);
     return state;
   }
 
@@ -42766,16 +42780,10 @@ final class Core {
         Core.append(components, component);
       }
     }
-    Object instruction_component = new java.util.LinkedHashMap<String, Object>();
-    Core.set(instruction_component, "id", "root::instruction");
-    Core.set(instruction_component, "owner", "root");
-    Core.set(instruction_component, "kind", "instruction");
-    Object instruction = Core.get(state, "stage_instruction", "");
-    Core.set(instruction_component, "current", instruction);
-    Core.set(instruction_component, "description", "High-level instruction rendered at the top of the actor definition; survives stage rebuilds.");
-    Core.set(instruction_component, "constraints", "Keep this as a concise standing strategy or rule.");
-    Core.set(instruction_component, "format", "text");
-    Core.append(components, instruction_component);
+    Object stage_instruction_components = Core._agent_stage_instruction_components(state);
+    for (Object stage_instruction_component : Core.iter(stage_instruction_components)) {
+      Core.append(components, stage_instruction_component);
+    }
     Object runtime_component = new java.util.LinkedHashMap<String, Object>();
     Core.set(runtime_component, "id", "root.agent.runtime");
     Core.set(runtime_component, "owner", "root.agent");
@@ -42800,11 +42808,7 @@ final class Core {
 
   static Object _agent_apply_optimized_components(Object state, Object component_map) {
     axirCoverageMark("_agent_apply_optimized_components");
-    Object has_instruction = Core.mapContains(component_map, "root::instruction");
-    if (Core.truthy(has_instruction)) {
-      Object instruction = Core.get(component_map, "root::instruction", "");
-      Core._agent_set_instruction(state, instruction);
-    }
+    Core._agent_apply_stage_instruction_components(state, component_map);
     Object has_runtime = Core.mapContains(component_map, "root.agent.runtime");
     if (Core.truthy(has_runtime)) {
       Object runtime = Core.get(component_map, "root.agent.runtime", null);
@@ -43478,12 +43482,12 @@ final class Core {
     if (Core.truthy(observation_boundaries)) {
       Object agent_callables = Core._agent_runtime_callable_names(state);
       Core.set(runtime_options, "agentCallables", agent_callables);
+      Object context_policy = Core.get(state, "context_policy", empty_map);
+      Object configured_chars = Core.get(context_policy, "maxRuntimeChars", 12000);
+      Object actor_context = Core.get(state, "last_actor_context", empty_map);
+      Object output_chars = Core.get(actor_context, "dynamicRuntimeChars", configured_chars);
+      Core.set(runtime_options, "observationChars", output_chars);
     }
-    Object context_policy = Core.get(state, "context_policy", empty_map);
-    Object configured_chars = Core.get(context_policy, "maxRuntimeChars", 12000);
-    Object actor_context = Core.get(state, "last_actor_context", empty_map);
-    Object output_chars = Core.get(actor_context, "dynamicRuntimeChars", configured_chars);
-    Core.set(runtime_options, "observationChars", output_chars);
     Core.mapDelete(runtime_options, "runtime");
     Core.mapDelete(runtime_options, "executionContext");
     Core.mapDelete(runtime_options, "inheritedExecutionContext");
@@ -46729,7 +46733,7 @@ final class Core {
     Core._agent_begin_citation_checks(state, executor_payload);
     Object responder_output = new java.util.LinkedHashMap<String, Object>();
     try {
-      responder_output = Core._agent_controlled_stage_forward(responder, client, responder_values, responder_options);
+      responder_output = Core._agent_responder_stage_forward(responder, client, responder_values, responder_options);
     } catch (RuntimeException responder_error) {
       Core._agent_end_citation_checks(state);
       throw Core.asRuntime(responder_error);
@@ -46802,9 +46806,9 @@ final class Core {
       Object distiller = Core._render_rlm_distiller_description(state, options);
       Object responder = Core._render_rlm_responder_description(state, options);
       Core.set(state, "executor_description_base", executor);
-      Core.set(state, "distiller_description", distiller);
+      Core.set(state, "distiller_description_base", distiller);
       Core.set(state, "responder_description", responder);
-      Core._agent_refresh_actor_instruction(state);
+      Core._agent_refresh_stage_instructions(state);
     }
     Core.set(state, "mcp_run_context_active", Boolean.TRUE);
     return call;
@@ -47675,6 +47679,7 @@ final class Core {
 
   static Object _agent_stream_citation_delta(Object state, Object envelope) {
     axirCoverageMark("_agent_stream_citation_delta");
+    envelope = Core._agent_stream_retry_version(state, envelope);
     Object empty_map = new java.util.LinkedHashMap<String, Object>();
     Object citations = Core.get(state, "citations", empty_map);
     Object enabled = Core.get(citations, "enabled", Boolean.FALSE);
@@ -47785,7 +47790,7 @@ final class Core {
     Core.set(state, "stream_citation_version", no_citation_version);
     Object responder_output = new java.util.LinkedHashMap<String, Object>();
     try {
-      responder_output = Core._agent_controlled_stage_streaming_forward(responder, state, client, responder_values, responder_options, sink);
+      responder_output = Core._agent_responder_stage_streaming_forward(responder, state, client, responder_values, responder_options, sink);
     } catch (RuntimeException responder_error) {
       Core._agent_end_citation_checks(state);
       throw Core.asRuntime(responder_error);
@@ -47985,7 +47990,7 @@ final class Core {
     Core.append(keys, "runtime_contract");
     Core.append(keys, "distiller_signature");
     Core.append(keys, "executor_signature");
-    Core.append(keys, "distiller_description");
+    Core.append(keys, "distiller_description_base");
     Core.append(keys, "executor_description_base");
     Core.append(keys, "responder_description");
     Object fields = new java.util.LinkedHashMap<String, Object>();
@@ -48027,7 +48032,7 @@ final class Core {
     Core.set(fields, "runtime_contract", contract);
     Core.set(fields, "distiller_signature", distiller_signature);
     Core.set(fields, "executor_signature", executor_signature);
-    Core.set(fields, "distiller_description", distiller_description);
+    Core.set(fields, "distiller_description_base", distiller_description);
     Core.set(fields, "executor_description_base", executor_description);
     Core.set(fields, "responder_description", responder_description);
     return fields;
@@ -48093,7 +48098,7 @@ final class Core {
       Core.set(state, "stage_mode", mode);
       Object prompt_policy = Core._build_agent_actor_prompt_policy(state);
       Core.set(state, "actor_prompt_policy", prompt_policy);
-      Core._agent_refresh_actor_instruction(state);
+      Core._agent_refresh_stage_instructions(state);
     }
     Object record = new java.util.LinkedHashMap<String, Object>();
     Core.set(record, "mode", mode);
@@ -50417,6 +50422,198 @@ final class Core {
       attempt = Core.add(attempt, 1);
     }
     return output;
+  }
+
+  static Object _agent_compose_distiller_description(Object state) {
+    axirCoverageMark("_agent_compose_distiller_description");
+    Object instruction_raw = Core.get(state, "distiller_stage_instruction", "");
+    Object instruction = Core.stringTrim(instruction_raw);
+    Object has_instruction = Core.ne(instruction, "");
+    Object has_base = Core.mapContains(state, "distiller_description_base");
+    Object base = Core.get(state, "distiller_description_base", null);
+    if (Core.truthy(has_instruction)) {
+      // empty
+    }
+    if (!Core.truthy(has_instruction)) {
+      if (Core.truthy(has_base)) {
+        Core.set(state, "distiller_description", base);
+      }
+      return base;
+    }
+    Object composed = instruction;
+    Object base_is_string = Core.typeIs(base, "string");
+    if (Core.truthy(base_is_string)) {
+      Object base_trimmed = Core.stringTrim(base);
+      Object has_text = Core.ne(base_trimmed, "");
+      if (Core.truthy(has_text)) {
+        composed = Core.stringFormat("{}\n\n{}", instruction, base_trimmed);
+      }
+    }
+    Core.set(state, "distiller_description", composed);
+    return composed;
+  }
+
+  static Object _agent_refresh_stage_instructions(Object state) {
+    axirCoverageMark("_agent_refresh_stage_instructions");
+    Object composed = Core._agent_refresh_actor_instruction(state);
+    Core._agent_compose_distiller_description(state);
+    return composed;
+  }
+
+  static Object _agent_stage_instruction_components(Object state) {
+    axirCoverageMark("_agent_stage_instruction_components");
+    Object components = new java.util.ArrayList<Object>();
+    Object distiller_component = new java.util.LinkedHashMap<String, Object>();
+    Core.set(distiller_component, "id", "ctx.root::instruction");
+    Core.set(distiller_component, "owner", "ctx.root");
+    Core.set(distiller_component, "kind", "instruction");
+    Object distiller_instruction = Core.get(state, "distiller_stage_instruction", "");
+    Core.set(distiller_component, "current", distiller_instruction);
+    Core.set(distiller_component, "description", "High-level instruction rendered at the top of the distiller's actor definition; survives stage rebuilds.");
+    Core.set(distiller_component, "constraints", "Keep this as a concise standing strategy or rule.");
+    Core.set(distiller_component, "format", "text");
+    Core.append(components, distiller_component);
+    Object executor_instruction = Core.get(state, "stage_instruction", "");
+    Object executor_component = new java.util.LinkedHashMap<String, Object>();
+    Core.set(executor_component, "id", "task.root::instruction");
+    Core.set(executor_component, "owner", "task.root");
+    Core.set(executor_component, "kind", "instruction");
+    Core.set(executor_component, "current", executor_instruction);
+    Core.set(executor_component, "description", "High-level instruction rendered at the top of the executor's actor definition; survives stage rebuilds.");
+    Core.set(executor_component, "constraints", "Keep this as a concise standing strategy or rule.");
+    Core.set(executor_component, "format", "text");
+    Core.append(components, executor_component);
+    Object legacy_component = new java.util.LinkedHashMap<String, Object>();
+    Core.set(legacy_component, "id", "root::instruction");
+    Core.set(legacy_component, "owner", "root");
+    Core.set(legacy_component, "kind", "instruction");
+    Core.set(legacy_component, "current", executor_instruction);
+    Core.set(legacy_component, "description", "Earlier key for task.root::instruction, the executor's instruction. Applying it changes only the executor.");
+    Core.set(legacy_component, "constraints", "Keep this as a concise standing strategy or rule.");
+    Core.set(legacy_component, "format", "text");
+    Core.set(legacy_component, "alias_of", "task.root::instruction");
+    Core.append(components, legacy_component);
+    return components;
+  }
+
+  static Object _agent_apply_stage_instruction_components(Object state, Object component_map) {
+    axirCoverageMark("_agent_apply_stage_instruction_components");
+    Object has_legacy = Core.mapContains(component_map, "root::instruction");
+    if (Core.truthy(has_legacy)) {
+      Object legacy_instruction = Core.get(component_map, "root::instruction", "");
+      Core._agent_set_instruction(state, legacy_instruction);
+    }
+    Object has_executor = Core.mapContains(component_map, "task.root::instruction");
+    if (Core.truthy(has_executor)) {
+      Object executor_instruction = Core.get(component_map, "task.root::instruction", "");
+      Core._agent_set_instruction(state, executor_instruction);
+    }
+    Object has_distiller = Core.mapContains(component_map, "ctx.root::instruction");
+    if (Core.truthy(has_distiller)) {
+      Object distiller_raw = Core.get(component_map, "ctx.root::instruction", "");
+      Object distiller_instruction = Core.stringTrim(distiller_raw);
+      Core.set(state, "distiller_stage_instruction", distiller_instruction);
+      Core._agent_compose_distiller_description(state);
+    }
+    return Boolean.TRUE;
+  }
+
+  static Object _agent_responder_stage_forward(Object stage, Object client, Object values, Object options) {
+    axirCoverageMark("_agent_responder_stage_forward");
+    Object output = Core.none();
+    Object attempt = 0;
+    while (Core.truthy(Boolean.TRUE)) {
+      Object answered = Boolean.FALSE;
+      try {
+        Object reply = Core._agent_controlled_stage_forward(stage, client, values, options);
+        output = reply;
+        answered = Boolean.TRUE;
+      } catch (RuntimeException reply_error) {
+        Object retries_spent = Core.gte(attempt, 3);
+        if (Core.truthy(retries_spent)) {
+          throw Core.asRuntime(reply_error);
+        }
+        Object cut_off = Core._agent_is_cut_off_reply_error(reply_error);
+        if (Core.truthy(cut_off)) {
+          // empty
+        }
+        if (!Core.truthy(cut_off)) {
+          throw Core.asRuntime(reply_error);
+        }
+      }
+      if (Core.truthy(answered)) {
+        break;
+      }
+      attempt = Core.add(attempt, 1);
+    }
+    return output;
+  }
+
+  static Object _agent_responder_stage_streaming_forward(Object stage, Object state, Object client, Object values, Object options, Object sink) {
+    axirCoverageMark("_agent_responder_stage_streaming_forward");
+    Core.set(state, "stream_version_offset", 0);
+    Core.set(state, "stream_last_version", -1);
+    Object output = Core.none();
+    Object attempt = 0;
+    while (Core.truthy(Boolean.TRUE)) {
+      Object answered = Boolean.FALSE;
+      try {
+        Object reply = Core._agent_controlled_stage_streaming_forward(stage, state, client, values, options, sink);
+        output = reply;
+        answered = Boolean.TRUE;
+      } catch (RuntimeException reply_error) {
+        Object retries_spent = Core.gte(attempt, 3);
+        if (Core.truthy(retries_spent)) {
+          throw Core.asRuntime(reply_error);
+        }
+        Object cut_off = Core._agent_is_cut_off_reply_error(reply_error);
+        if (Core.truthy(cut_off)) {
+          // empty
+        }
+        if (!Core.truthy(cut_off)) {
+          throw Core.asRuntime(reply_error);
+        }
+        Object last_version = Core.get(state, "stream_last_version", -1);
+        Object next_offset = Core.add(last_version, 1);
+        Core.set(state, "stream_version_offset", next_offset);
+      }
+      if (Core.truthy(answered)) {
+        break;
+      }
+      attempt = Core.add(attempt, 1);
+    }
+    Core.set(state, "stream_version_offset", 0);
+    return output;
+  }
+
+  static Object _agent_stream_retry_version(Object state, Object envelope) {
+    axirCoverageMark("_agent_stream_retry_version");
+    Object envelope_is_map = Core.typeIs(envelope, "object");
+    Object not_map = Core.not(envelope_is_map);
+    if (Core.truthy(not_map)) {
+      return envelope;
+    }
+    Object version = Core.get(envelope, "version", null);
+    Object version_is_number = Core.typeIs(version, "number");
+    Object not_number = Core.not(version_is_number);
+    if (Core.truthy(not_number)) {
+      return envelope;
+    }
+    Object offset = Core.get(state, "stream_version_offset", 0);
+    Object shifted = Core.add(version, offset);
+    Object last = Core.get(state, "stream_last_version", -1);
+    Object newer = Core.gt(shifted, last);
+    if (Core.truthy(newer)) {
+      Core.set(state, "stream_last_version", shifted);
+    }
+    Object unshifted = Core.eq(offset, 0);
+    if (Core.truthy(unshifted)) {
+      return envelope;
+    }
+    Object out = new java.util.LinkedHashMap<String, Object>();
+    out = Core.mapMerge(out, envelope);
+    Core.set(out, "version", shifted);
+    return out;
   }
 
   static Object _flow_factory(Object options) {
