@@ -822,6 +822,7 @@ struct Core {
   static Value router_embed_route(Value request, Value entries);
   static Value _provider_route_score(Value provider, Value requirements);
   static Value _ai_merge_citation_metadata(Value target, Value incoming);
+  static Value _ai_stream_text_or_empty(Value fields, Value key);
   static Value provider_route_recommendation(Value providers, Value request, Value options);
   static Value _provider_route_any_supports(Value providers, Value path);
   static Value provider_route_validation(Value providers, Value request, Value processing, Value options);
@@ -1027,6 +1028,7 @@ struct Core {
   static Value _anthropic_document_input(Value part);
   static Value _provider_validate_documents(Value profile, Value request, Value options);
   static Value _anthropic_document_part(Value doc);
+  static Value _provider_apply_tool_call_message_content(Value payload);
   static Value chat_session_mode_enabled(Value options);
   static Value _eval_codepoints_impl(Value text);
   static Value fold_stream(Value events);
@@ -1405,8 +1407,8 @@ struct Core {
   static Value _resolve_agent_executor_model_policy(Value options);
   static Value _agent_eval_marks(Value state);
   static Value _agent_eval_function_calls(Value traces);
-  static Value _select_agent_executor_model(Value policy, Value actor_model_state);
   static Value _agent_eval_run(Value state, Value marks);
+  static Value _select_agent_executor_model(Value policy, Value actor_model_state);
   static Value _agent_compute_effective_chat_budget(Value base_budget, Value fixed_overhead_chars);
   static Value _agent_action_log_char_count(Value entries);
   static Value _build_agent_run_prediction(Value state, Value marks, Value completion, Value usage, Value trace);
@@ -1527,7 +1529,7 @@ struct Core {
   static Value _build_executor_inputs(Value state, Value values, Value distiller_payload);
   static Value _build_responder_inputs(Value state, Value values, Value executor_payload);
   static Value _agent_render_field_token(Value field);
-  static Value _build_responder_signature(Value sig, Value context_fields, Value citations);
+  static Value _build_responder_signature(Value sig, Value context_fields, Value citations, Value memories);
   static Value _resolve_agent_citations(Value options, Value sig);
   static Value _agent_collect_citation_ids(Value ids, Value node, Value depth);
   static Value _agent_begin_citation_checks(Value state, Value executor_payload);
@@ -1662,6 +1664,19 @@ struct Core {
   static Value _agent_responder_stage_forward(Value stage, Value client, Value values, Value options);
   static Value _agent_responder_stage_streaming_forward(Value stage, Value state, Value client, Value values, Value options, Value sink);
   static Value _agent_stream_retry_version(Value state, Value envelope);
+  static Value _agent_normalize_catalog_skill_entry(Value entry);
+  static Value _agent_resolve_responder_memories(Value options, Value policy_flags, Value responder_exclude);
+  static Value _agent_responder_memories_value(Value state, Value values);
+  static Value _agent_option_truthy(Value value);
+  static Value _agent_inspect_runtime_requested(Value options, Value context_config);
+  static Value _agent_context_field_names(Value options, Value context_camel);
+  static Value _agent_context_field_limit_valid(Value value);
+  static Value _agent_context_field_prompt_configs(Value options);
+  static Value _agent_inline_context_field_tokens(Value state, Value inputs);
+  static Value _agent_estimate_value_size(Value value);
+  static Value _agent_context_field_inline_value(Value value, Value config);
+  static Value _agent_add_inline_context_values(Value state, Value values, Value context);
+  static Value _agent_context_field_prompt_mode(Value state, Value name, Value value, Value mode);
   static Value _flow_factory(Value options);
   static Value _program_descriptor(Value kind, Value id, Value metadata);
   static Value _program_trace_event(Value program_id, Value kind, Value payload);
@@ -1729,8 +1744,8 @@ struct Core {
   static Value event_retry_transition(Value invocation_started, Value retry_safety, Value attempt, Value max_attempts);
   static Value event_resolve_path(Value ingress, Value path, Value continuation);
   static Value mcp_resolve_known_era(Value configured, Value hint, Value cached, Value stored);
-  static Value event_map_input(Value ingress, Value plan, Value signature_fields, Value continuation);
   static Value mcp_select_mutual_version(Value error_data, Value client_versions);
+  static Value event_map_input(Value ingress, Value plan, Value signature_fields, Value continuation);
   static Value mcp_build_request_meta(Value existing, Value protocol_version, Value client_capabilities, Value client_info, Value log_level, Value traceparent, Value tracestate);
   static Value mcp_client_capabilities(Value has_roots, Value has_sampling, Value has_elicitation, Value era, Value tasks_extension);
   static Value event_normalize_input(Value input, Value signature_fields);

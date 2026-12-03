@@ -369,6 +369,15 @@ async function record(name: string, spec: Case): Promise<JsonMap | undefined> {
           : withFunc(item)
     );
   }
+  // The ports read scripted host skill search results from the options; TS
+  // takes them as an onSkillsSearch callback.
+  const skillSearchResults = options.skillSearchResults;
+  if (skillSearchResults && typeof skillSearchResults === 'object') {
+    const bySearch = skillSearchResults as Record<string, unknown[]>;
+    options.onSkillsSearch = (searches: readonly string[]) =>
+      searches.flatMap((search) => bySearch[search] ?? []);
+    delete options.skillSearchResults;
+  }
   for (const label of spec.observers ?? []) {
     if (label === 'used_memories') options.onUsedMemories = observe(label);
     if (label === 'used_skills') options.onUsedSkills = observe(label);
@@ -994,6 +1003,50 @@ const cases: Record<string, Case> = {
     },
     features: { functions: false, streaming: false, structured_outputs: false },
     responses: [...baseActors(), { content: 'Answer: Refunds take 30 days.' }],
+    runtime_script: baseRuntime(),
+    first_requests: true,
+  }),
+  // A catalog listed without skill bodies (the host loads them through
+  // onSkillsSearch) still shows under Available Skills in both actor stages.
+  'agent-first-requests-skills-catalog-listed': legacyCompletionFixture({
+    kind: 'agent_forward',
+    options: {
+      directResponse: 'off',
+      skillSearchResults: {},
+      skillsCatalog: [
+        {
+          id: 'shipping',
+          name: 'Shipping policy',
+          description: 'How shipping works',
+        },
+        { id: 'refunds', name: 'Refund policy' },
+      ],
+    },
+    features: { functions: false, streaming: false, structured_outputs: false },
+    responses: [...baseActors(), { content: 'Answer: Refunds take 30 days.' }],
+    runtime_script: baseRuntime(),
+    first_requests: true,
+  }),
+  // responderMemories: the responder gets the run's memories as an optional
+  // Memories input ahead of Context Data.
+  'agent-first-requests-responder-memories': legacyCompletionFixture({
+    kind: 'agent_forward',
+    input: {
+      question: 'How much is the refund?',
+      memories: [
+        { id: 'units', content: 'Always use metric units.' },
+        { id: 'currency', content: 'Quote amounts in EUR.' },
+      ],
+    },
+    options: {
+      directResponse: 'off',
+      responderMemories: true,
+      memoriesCatalog: [
+        { id: 'mem-refunds', content: 'Refunds settle in 30 days.' },
+      ],
+    },
+    features: { functions: false, streaming: false, structured_outputs: false },
+    responses: [...baseActors(), { content: 'Answer: 30 EUR.' }],
     runtime_script: baseRuntime(),
     first_requests: true,
   }),
@@ -1729,6 +1782,169 @@ const cases: Record<string, Case> = {
     runtime_script: baseRuntime(),
     keeps_date_text:
       'Port-only: parse_dates false on the forward call wins over the agent constructor, so the responder keeps the model text of the date field; TS always parses it.',
+  }),
+  // ----- option shapes the ports read from plain maps (audit of #941) -----
+  // autoUpgrade: false turns auto-promotion off, so an agent without context
+  // fields gets no Context Metadata input.
+  'agent-first-requests-auto-upgrade-off': legacyCompletionFixture({
+    kind: 'agent_forward',
+    signature: 'question:string, policyDoc:string -> answer:string',
+    input: {
+      question: 'How long do refunds take?',
+      policyDoc: 'Refunds take 30 days after approval.',
+    },
+    options: { directResponse: 'off', autoUpgrade: false },
+    features: { functions: false, streaming: false, structured_outputs: false },
+    responses: [...baseActors(), { content: 'Answer: Refunds take 30 days.' }],
+    runtime_script: baseRuntime(),
+    first_requests: true,
+  }),
+  // A non-boolean functionDiscovery switch reads by its truthiness.
+  'agent-first-requests-function-discovery-truthy': legacyCompletionFixture({
+    kind: 'agent_forward',
+    options: {
+      directResponse: 'off',
+      functionDiscovery: 'yes',
+      functions: TOOL_GROUPS,
+    },
+    features: { functions: false, streaming: false, structured_outputs: false },
+    responses: [...baseActors(), { content: 'Answer: Refunds take 30 days.' }],
+    runtime_script: baseRuntime(),
+    first_requests: true,
+  }),
+  // The lean preset turns on state inspection: both actors list inspectRuntime.
+  'agent-first-requests-context-policy-lean': legacyCompletionFixture({
+    kind: 'agent_forward',
+    options: { directResponse: 'off', contextPolicy: { preset: 'lean' } },
+    features: { functions: false, streaming: false, structured_outputs: false },
+    responses: [...baseActors(), { content: 'Answer: Refunds take 30 days.' }],
+    runtime_script: baseRuntime(),
+    first_requests: true,
+  }),
+  // The responder's citations field, with its record-id clause.
+  'agent-first-requests-citations': legacyCompletionFixture({
+    kind: 'agent_forward',
+    options: { directResponse: 'off', citations: true },
+    features: { functions: false, streaming: false, structured_outputs: false },
+    responses: [...baseActors(), { content: 'Answer: Refunds take 30 days.' }],
+    runtime_script: baseRuntime(),
+    first_requests: true,
+  }),
+  // Context fields with prompt limits: a JSON value within promptMaxChars and
+  // a text cut to keepInPromptChars are distiller inputs; a plain name stays
+  // runtime-only.
+  'agent-first-requests-context-field-prompt-limits': legacyCompletionFixture({
+    kind: 'agent_forward',
+    signature:
+      'question:string, policyDoc:string, records:json, notes?:string -> answer:string',
+    input: {
+      question: 'How long do refunds take?',
+      policyDoc:
+        'Refunds take 30 days after approval. Store credit is instant.',
+      records: [
+        { days: 30, id: 'r1' },
+        { days: 2, id: 'r2' },
+      ],
+      notes: 'Escalate disputes.',
+    },
+    options: {
+      directResponse: 'off',
+      contextFields: [
+        'notes',
+        { field: 'records', promptMaxChars: 100 },
+        { field: 'policyDoc', keepInPromptChars: 20 },
+      ],
+    },
+    features: { functions: false, streaming: false, structured_outputs: false },
+    responses: [...baseActors(), { content: 'Answer: Refunds take 30 days.' }],
+    runtime_script: baseRuntime(),
+    first_requests: true,
+  }),
+  // Over promptMaxChars a value stays runtime-only; reverseTruncate keeps the
+  // end of the text; keepInPromptChars on a non-string inlines nothing.
+  'agent-first-requests-context-field-runtime-limits': legacyCompletionFixture({
+    kind: 'agent_forward',
+    signature:
+      'question:string, policyDoc:string, records:json, notes:string -> answer:string',
+    input: {
+      question: 'How long do refunds take?',
+      policyDoc:
+        'Refunds take 30 days after approval. Store credit is instant.',
+      records: [
+        { days: 30, id: 'r1' },
+        { days: 2, id: 'r2' },
+      ],
+      notes: 'Escalate disputes to the billing team.',
+    },
+    options: {
+      directResponse: 'off',
+      contextFields: [
+        { field: 'notes', promptMaxChars: 10 },
+        { field: 'policyDoc', keepInPromptChars: 12, reverseTruncate: true },
+        { field: 'records', keepInPromptChars: 40 },
+      ],
+    },
+    features: { functions: false, streaming: false, structured_outputs: false },
+    responses: [...baseActors(), { content: 'Answer: Refunds take 30 days.' }],
+    runtime_script: baseRuntime(),
+    first_requests: true,
+  }),
+  // A boolean context value is described as type=boolean.
+  'agent-first-requests-context-field-boolean': legacyCompletionFixture({
+    kind: 'agent_forward',
+    signature: 'question:string, expedited:boolean -> answer:string',
+    input: { question: 'How long do refunds take?', expedited: true },
+    options: { directResponse: 'off', contextFields: ['expedited'] },
+    features: { functions: false, streaming: false, structured_outputs: false },
+    responses: [...baseActors(), { content: 'Answer: Refunds take 30 days.' }],
+    runtime_script: baseRuntime(),
+    first_requests: true,
+  }),
+  // Catalog memories recall() can never load (no content, a numeric id) are
+  // left out of the catalog and the relevance hint.
+  'agent-first-requests-memories-catalog-unloadable': legacyCompletionFixture({
+    kind: 'agent_forward',
+    options: {
+      directResponse: 'off',
+      memoriesCatalog: [
+        { content: 'Refunds settle in 30 days.', id: 'mem-refunds' },
+        { id: 'mem-broken' },
+        { content: 'Store credit is instant.', id: 7 },
+      ],
+    },
+    features: { functions: false, streaming: false, structured_outputs: false },
+    responses: [...baseActors(), { content: 'Answer: Refunds take 30 days.' }],
+    runtime_script: baseRuntime(),
+    first_requests: true,
+  }),
+  // A function group without a title is titled by its namespace.
+  'agent-first-requests-group-untitled': legacyCompletionFixture({
+    kind: 'agent_forward',
+    options: {
+      directResponse: 'off',
+      functionDiscovery: true,
+      functions: [
+        {
+          namespace: 'crm',
+          description: 'Customer records',
+          functions: [
+            {
+              name: 'lookup',
+              description: 'Look up a customer by id',
+              parameters: {
+                type: 'object',
+                properties: { id: { type: 'string' } },
+                required: ['id'],
+              },
+            },
+          ],
+        },
+      ],
+    },
+    features: { functions: false, streaming: false, structured_outputs: false },
+    responses: [...baseActors(), { content: 'Answer: Refunds take 30 days.' }],
+    runtime_script: baseRuntime(),
+    first_requests: true,
   }),
 };
 

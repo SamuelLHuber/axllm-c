@@ -2977,7 +2977,7 @@ def _agent_factory(signature: Any, options: Any) -> Any:
     else:
         sig = signature
     context_camel = _core_get(options, "contextFields", empty_list)
-    context_fields = _core_get(options, "context_fields", context_camel)
+    context_fields = _agent_context_field_names(options, context_camel)
     executor_options = _core_get(options, "executor_options", empty_map)
     executor_options_camel = _core_get(options, "executorOptions", executor_options)
     responder_options = _core_get(options, "responder_options", empty_map)
@@ -3065,7 +3065,9 @@ def _agent_factory(signature: Any, options: Any) -> Any:
     state["llm_query_description"] = llm_query_description
     citations = _resolve_agent_citations(options, sig)
     state["citations"] = citations
-    responder_signature = _build_responder_signature(sig, context_fields, citations)
+    responder_memories = _agent_resolve_responder_memories(options, policy_flags, responder_exclude)
+    state["responder_memories"] = responder_memories
+    responder_signature = _build_responder_signature(sig, context_fields, citations, responder_memories)
     state["responder_signature"] = responder_signature
     state["chat_log"] = chat_log
     state["usage"] = usage
@@ -3389,7 +3391,7 @@ def _resolve_agent_auto_upgrade(options: Any) -> Any:
     empty_map = {}
     raw_camel = _core_get(options, "autoUpgrade", True)
     raw = _core_get(options, "auto_upgrade", raw_camel)
-    root_is_bool = _core_type_is(raw, "bool")
+    root_is_bool = _core_type_is(raw, "boolean")
     root_is_object = _core_type_is(raw, "object")
     root_enabled = True
     function_enabled = True
@@ -3406,7 +3408,7 @@ def _resolve_agent_auto_upgrade(options: Any) -> Any:
             raw_function = _core_get(raw, "function_discovery", raw_function)
             raw_context = _core_get(raw, "contextFields", True)
             raw_context = _core_get(raw, "context_fields", raw_context)
-            raw_function_is_bool = _core_type_is(raw_function, "bool")
+            raw_function_is_bool = _core_type_is(raw_function, "boolean")
             if raw_function_is_bool:
                 function_enabled = raw_function
             else:
@@ -3416,7 +3418,7 @@ def _resolve_agent_auto_upgrade(options: Any) -> Any:
                     function_enabled = True
                 else:
                     pass
-            raw_context_is_bool = _core_type_is(raw_context, "bool")
+            raw_context_is_bool = _core_type_is(raw_context, "boolean")
             if raw_context_is_bool:
                 context_enabled = raw_context
             else:
@@ -3531,7 +3533,7 @@ def _agent_policy_flags(options: Any, callable_split: Any, auto_upgrade: Any) ->
     has_function_discovery = _core_or(has_function_discovery_camel, has_function_discovery_snake)
     function_discovery_camel = _core_get(options, "functionDiscovery", False)
     function_discovery_direct = _core_get(options, "function_discovery", function_discovery_camel)
-    function_discovery = function_discovery_direct
+    function_discovery = _agent_option_truthy(function_discovery_direct)
     if has_function_discovery:
         pass
     else:
@@ -3597,7 +3599,7 @@ def _agent_policy_flags(options: Any, callable_split: Any, auto_upgrade: Any) ->
     inspect_camel = _core_get(options, "hasInspectRuntime", False)
     inspect_direct = _core_get(options, "has_inspect_runtime", inspect_camel)
     context_config = _core_get(options, "context", None)
-    has_context_config = _core_type_is(context_config, "object")
+    has_context_config = _agent_inspect_runtime_requested(options, context_config)
     inspect_mode = _core_or(inspect_direct, has_context_config)
     relevance_camel = _core_get(options, "relevanceRanking", True)
     relevance_raw = _core_get(options, "relevance_ranking", relevance_camel)
@@ -5084,53 +5086,6 @@ def _agent_eval_function_calls(traces: Any) -> Any:
     return calls
 
 
-def _select_agent_executor_model(policy: Any, actor_model_state: Any) -> Any:
-    _core_coverage_mark("_select_agent_executor_model")
-    none = _core_none()
-    is_list = _core_type_is(policy, "list")
-    if is_list:
-        pass
-    else:
-        return none
-    errors = _core_get(actor_model_state, "consecutiveErrorTurns", 0)
-    matched = _core_get(actor_model_state, "matchedNamespaces", None)
-    matched_is_list = _core_type_is(matched, "list")
-    if matched_is_list:
-        pass
-    else:
-        matched = []
-    selected = _core_none()
-    for entry in policy:
-        model = _core_get(entry, "model", "")
-        above = _core_get(entry, "aboveErrorTurns", None)
-        namespaces = _core_get(entry, "namespaces", None)
-        trigger = False
-        has_above = _core_is_not_none(above)
-        if has_above:
-            error_trigger = _core_gte(errors, above)
-            if error_trigger:
-                trigger = True
-            else:
-                pass
-        else:
-            pass
-        namespaces_is_list = _core_type_is(namespaces, "list")
-        if namespaces_is_list:
-            for namespace in namespaces:
-                namespace_match = _core_contains(matched, namespace)
-                if namespace_match:
-                    trigger = True
-                else:
-                    pass
-        else:
-            pass
-        if trigger:
-            selected = model
-        else:
-            pass
-    return selected
-
-
 def _agent_eval_run(state: Any, marks: Any) -> Any:
     _core_coverage_mark("_agent_eval_run")
     empty_list = []
@@ -5214,6 +5169,53 @@ def _agent_eval_run(state: Any, marks: Any) -> Any:
     run["turnCount"] = turn_count
     run["failureSignals"] = signals
     return run
+
+
+def _select_agent_executor_model(policy: Any, actor_model_state: Any) -> Any:
+    _core_coverage_mark("_select_agent_executor_model")
+    none = _core_none()
+    is_list = _core_type_is(policy, "list")
+    if is_list:
+        pass
+    else:
+        return none
+    errors = _core_get(actor_model_state, "consecutiveErrorTurns", 0)
+    matched = _core_get(actor_model_state, "matchedNamespaces", None)
+    matched_is_list = _core_type_is(matched, "list")
+    if matched_is_list:
+        pass
+    else:
+        matched = []
+    selected = _core_none()
+    for entry in policy:
+        model = _core_get(entry, "model", "")
+        above = _core_get(entry, "aboveErrorTurns", None)
+        namespaces = _core_get(entry, "namespaces", None)
+        trigger = False
+        has_above = _core_is_not_none(above)
+        if has_above:
+            error_trigger = _core_gte(errors, above)
+            if error_trigger:
+                trigger = True
+            else:
+                pass
+        else:
+            pass
+        namespaces_is_list = _core_type_is(namespaces, "list")
+        if namespaces_is_list:
+            for namespace in namespaces:
+                namespace_match = _core_contains(matched, namespace)
+                if namespace_match:
+                    trigger = True
+                else:
+                    pass
+        else:
+            pass
+        if trigger:
+            selected = model
+        else:
+            pass
+    return selected
 
 
 def _agent_compute_effective_chat_budget(base_budget: Any, fixed_overhead_chars: Any) -> number:
@@ -7493,39 +7495,26 @@ def _agent_merge_skill_results(existing: Any, incoming: Any) -> Any:
 def _agent_normalize_skill_catalog(catalog: Any) -> Any:
     _core_coverage_mark("_agent_normalize_skill_catalog")
     empty = []
-    base = _agent_merge_skill_results(empty, catalog)
     catalog_by_id = {}
     catalog_is_list = _core_type_is(catalog, "list")
     if catalog_is_list:
         for raw in catalog:
-            normalized = _agent_normalize_skill_entry(raw)
+            normalized = _agent_normalize_catalog_skill_entry(raw)
             valid = _core_type_is(normalized, "object")
             if valid:
                 id = _core_get(normalized, "id", None)
-                description_raw = _core_get(raw, "description", None)
-                description_is_string = _core_type_is(description_raw, "string")
-                if description_is_string:
-                    normalized["description"] = description_raw
-                else:
-                    pass
                 catalog_by_id[id] = normalized
             else:
                 pass
     else:
         pass
-    base_count = _core_len(base)
-    has_base = _core_gt(base_count, 0)
-    if has_base:
-        ids = _core_map_keys(catalog_by_id)
-        sorted_ids = _core_sorted_strings(ids)
-        out = []
-        for sorted_id in sorted_ids:
-            item = _core_get(catalog_by_id, sorted_id, None)
-            out.append(item)
-        return out
-    else:
-        pass
-    return empty
+    ids = _core_map_keys(catalog_by_id)
+    sorted_ids = _core_sorted_strings(ids)
+    out = []
+    for sorted_id in sorted_ids:
+        item = _core_get(catalog_by_id, sorted_id, None)
+        out.append(item)
+    return out
 
 
 def _agent_catalog_skill_search(catalog: Any, searches: Any) -> Any:
@@ -7582,10 +7571,12 @@ def _agent_catalog_skill_search(catalog: Any, searches: Any) -> Any:
         for catalog_skill in catalog:
             catalog_id = _core_get(catalog_skill, "id", "")
             matches = _core_eq(catalog_id, matched_id)
-            if matches:
+            result_content = _core_get(catalog_skill, "content", None)
+            has_content = _core_type_is(result_content, "string")
+            loadable = _core_and(matches, has_content)
+            if loadable:
                 result = {}
                 result_name = _core_get(catalog_skill, "name", catalog_id)
-                result_content = _core_get(catalog_skill, "content", "")
                 result["id"] = catalog_id
                 result["name"] = result_name
                 result["content"] = result_content
@@ -9645,7 +9636,7 @@ def _agent_value_kind(value: Any) -> str:
         return "number"
     else:
         pass
-    is_bool = _core_type_is(value, "bool")
+    is_bool = _core_type_is(value, "boolean")
     if is_bool:
         return "boolean"
     else:
@@ -10498,6 +10489,7 @@ def _agent_render_context_metadata(state: Any, context: Any) -> str:
                 mode = _core_string_format("inline-truncated stringified(first {} chars)", preview_chars)
         else:
             pass
+        mode = _agent_context_field_prompt_mode(state, ck, cv, mode)
         line = _core_string_format("- {}: type={}, size={}, prompt={}", ck, value_type, size, mode)
         shape_keys = []
         shape_label = ""
@@ -10694,6 +10686,11 @@ def _build_responder_inputs(state: Any, values: Any, executor_payload: Any) -> A
     for key in exclude:
         _core_map_delete(out, key)
         _core_map_delete(non_ctx, key)
+    responder_memories = _core_get(state, "responder_memories", False)
+    if responder_memories:
+        out = _agent_responder_memories_value(state, out)
+    else:
+        pass
     return out
 
 
@@ -10761,7 +10758,7 @@ def _agent_render_field_token(field: Any) -> str:
     return result
 
 
-def _build_responder_signature(sig: Any, context_fields: Any, citations: Any) -> str:
+def _build_responder_signature(sig: Any, context_fields: Any, citations: Any, memories: bool) -> str:
     _core_coverage_mark("_build_responder_signature")
     empty_list = []
     input_fields = _core_get(sig, "input_fields", empty_list)
@@ -10782,6 +10779,29 @@ def _build_responder_signature(sig: Any, context_fields: Any, citations: Any) ->
             input_tokens.append(tok)
         else:
             pass
+    if memories:
+        declares_memories = False
+        for mem_field in input_fields:
+            mem_fname = _core_get(mem_field, "name", "")
+            is_memories_name = _core_eq(mem_fname, "memories")
+            if is_memories_name:
+                declares_memories = True
+            else:
+                pass
+        if declares_memories:
+            pass
+        else:
+            memories_field = {}
+            memories_field["name"] = "memories"
+            memories_type = {}
+            memories_type["name"] = "string"
+            memories_field["type"] = memories_type
+            memories_field["is_optional"] = True
+            memories_field["description"] = "Memories loaded for this run (facts, preferences, prior context), rendered as markdown blocks with `ID:` lines. Apply the ones that bear on the answer."
+            memories_tok = _agent_render_field_token(memories_field)
+            input_tokens.append(memories_tok)
+    else:
+        pass
     ctx_field = {}
     ctx_field["name"] = "contextData"
     ctx_type = {}
@@ -10803,7 +10823,7 @@ def _build_responder_signature(sig: Any, context_fields: Any, citations: Any) ->
         include_memory_ids = _core_get(citations, "includeMemoryIds", True)
         citations_description = "IDs of the evidence entries that directly support the answer: use the exact top-level keys of the contextData.evidence object. Cite only entries actually used. Leave empty when contextData.evidence is absent or was not needed."
         if include_memory_ids:
-            citations_description = "IDs of the evidence entries that directly support the answer: use the exact top-level keys of the contextData.evidence object, plus the id of any records inside it that were relied on (e.g. loaded memories). Cite only entries actually used. Leave empty when contextData.evidence is absent or was not needed."
+            citations_description = "IDs of the evidence entries that directly support the answer: use the exact top-level keys of the contextData.evidence object, plus the `id` of any records inside it that were relied on (e.g. loaded memories). Cite only entries actually used. Leave empty when contextData.evidence is absent or was not needed."
         else:
             pass
         citations_field["description"] = citations_description
@@ -14091,6 +14111,9 @@ def _agent_rlm_actor_signatures(state: Any, contract: Any) -> Any:
         distiller.append("memories?:string(cache) \"Memories already loaded for this run, rendered as markdown blocks with `ID:` lines. In JS, read `inputs.memories` as `[{ id, content }]`. Call `recall(...)` to load more.\"")
     else:
         pass
+    inline_context_tokens = _agent_inline_context_field_tokens(state, inputs)
+    for inline_context_token in inline_context_tokens:
+        distiller.append(inline_context_token)
     if context_metadata_enabled:
         distiller.append("contextMetadata?:string(cache) \"Metadata about pre-loaded context variables (type and size)\"")
     else:
@@ -14230,6 +14253,7 @@ def _agent_rlm_distiller_values(state: Any, non_ctx: Any, context: Any) -> Any:
     empty_list = []
     empty_map = {}
     out = _core_map_merge(non_ctx, empty_map)
+    out = _agent_add_inline_context_values(state, out, context)
     loaded_memories = _core_get(state, "loaded_memories", empty_list)
     memories_text = _agent_render_loaded_memories(loaded_memories)
     has_memories = _core_truthy(memories_text)
@@ -14734,7 +14758,7 @@ def _agent_js_value_type(value: Any) -> str:
         return "string"
     else:
         pass
-    is_bool = _core_type_is(value, "bool")
+    is_bool = _core_type_is(value, "boolean")
     if is_bool:
         return "boolean"
     else:
@@ -16546,5 +16570,376 @@ def _agent_stream_retry_version(state: Any, envelope: Any) -> Any:
     out = _core_map_merge(out, envelope)
     out["version"] = shifted
     return out
+
+
+def _agent_normalize_catalog_skill_entry(entry: Any) -> Any:
+    _core_coverage_mark("_agent_normalize_catalog_skill_entry")
+    is_map = _core_type_is(entry, "object")
+    if is_map:
+        pass
+    else:
+        none = _core_none()
+        return none
+    name_raw = _core_get(entry, "name", None)
+    name_is_string = _core_type_is(name_raw, "string")
+    if name_is_string:
+        pass
+    else:
+        none = _core_none()
+        return none
+    name = str(name_raw).strip("\t\n\x0b\x0c\r \xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff")
+    name_empty = _core_eq(name, "")
+    if name_empty:
+        none = _core_none()
+        return none
+    else:
+        pass
+    id_raw = _core_get(entry, "id", name)
+    id = name
+    id_is_string = _core_type_is(id_raw, "string")
+    if id_is_string:
+        id_trimmed = str(id_raw).strip("\t\n\x0b\x0c\r \xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff")
+        id_has_value = _core_ne(id_trimmed, "")
+        if id_has_value:
+            id = id_trimmed
+        else:
+            pass
+    else:
+        pass
+    out = {}
+    out["id"] = id
+    out["name"] = name
+    content = _core_get(entry, "content", None)
+    content_is_string = _core_type_is(content, "string")
+    if content_is_string:
+        out["content"] = content
+    else:
+        pass
+    description = _core_get(entry, "description", None)
+    description_is_string = _core_type_is(description, "string")
+    if description_is_string:
+        out["description"] = description
+    else:
+        pass
+    return out
+
+
+def _agent_resolve_responder_memories(options: Any, policy_flags: Any, responder_exclude: Any) -> bool:
+    _core_coverage_mark("_agent_resolve_responder_memories")
+    camel = _core_get(options, "responderMemories", False)
+    requested = _core_get(options, "responder_memories", camel)
+    requested_on = _core_eq(requested, True)
+    memories_mode = _core_get(policy_flags, "memoriesMode", False)
+    excluded = _core_contains(responder_exclude, "memories")
+    not_excluded = _core_not(excluded)
+    on = _core_and(requested_on, memories_mode)
+    enabled = _core_and(on, not_excluded)
+    return enabled
+
+
+def _agent_responder_memories_value(state: Any, values: Any) -> Any:
+    _core_coverage_mark("_agent_responder_memories_value")
+    empty_list = []
+    loaded_memories = _core_get(state, "loaded_memories", empty_list)
+    memories_text = _agent_render_loaded_memories(loaded_memories)
+    has_memories = _core_truthy(memories_text)
+    if has_memories:
+        values["memories"] = memories_text
+    else:
+        _core_map_delete(values, "memories")
+    return values
+
+
+def _agent_option_truthy(value: Any) -> bool:
+    _core_coverage_mark("_agent_option_truthy")
+    negated = _core_not(value)
+    out = _core_not(negated)
+    return out
+
+
+def _agent_inspect_runtime_requested(options: Any, context_config: Any) -> bool:
+    _core_coverage_mark("_agent_inspect_runtime_requested")
+    has_context_config = _core_type_is(context_config, "object")
+    if has_context_config:
+        return True
+    else:
+        pass
+    empty_map = {}
+    policy = _resolve_agent_context_policy(options)
+    inspection = _core_get(policy, "stateInspection", empty_map)
+    enabled = _core_get(inspection, "enabled", False)
+    return enabled
+
+
+def _agent_context_field_names(options: Any, context_camel: Any) -> Any:
+    _core_coverage_mark("_agent_context_field_names")
+    raw = _core_get(options, "context_fields", context_camel)
+    is_list = _core_type_is(raw, "list")
+    if is_list:
+        pass
+    else:
+        return raw
+    names = []
+    for entry in raw:
+        is_object = _core_type_is(entry, "object")
+        if is_object:
+            field = _core_get(entry, "field", "")
+            has_keep = _core_map_contains(entry, "keepInPromptChars")
+            has_max = _core_map_contains(entry, "promptMaxChars")
+            has_reverse = _core_map_contains(entry, "reverseTruncate")
+            both = _core_and(has_keep, has_max)
+            if both:
+                both_message = _core_string_format("contextField \"{}\" cannot set both promptMaxChars and keepInPromptChars", field)
+                both_error = _core_runtime_error(both_message)
+                raise both_error
+            else:
+                pass
+            no_keep = _core_not(has_keep)
+            reverse_alone = _core_and(has_reverse, no_keep)
+            if reverse_alone:
+                reverse_message = _core_string_format("contextField \"{}\" reverseTruncate requires keepInPromptChars", field)
+                reverse_error = _core_runtime_error(reverse_message)
+                raise reverse_error
+            else:
+                pass
+            if has_keep:
+                keep = _core_get(entry, "keepInPromptChars", None)
+                keep_valid = _agent_context_field_limit_valid(keep)
+                keep_invalid = _core_not(keep_valid)
+                if keep_invalid:
+                    keep_message = _core_string_format("contextField \"{}\" keepInPromptChars must be a finite number >= 0", field)
+                    keep_error = _core_runtime_error(keep_message)
+                    raise keep_error
+                else:
+                    pass
+            else:
+                pass
+            if has_max:
+                max = _core_get(entry, "promptMaxChars", None)
+                max_valid = _agent_context_field_limit_valid(max)
+                max_invalid = _core_not(max_valid)
+                if max_invalid:
+                    max_message = _core_string_format("contextField \"{}\" promptMaxChars must be a finite number >= 0", field)
+                    max_error = _core_runtime_error(max_message)
+                    raise max_error
+                else:
+                    pass
+            else:
+                pass
+            names.append(field)
+        else:
+            names.append(entry)
+    return names
+
+
+def _agent_context_field_limit_valid(value: Any) -> bool:
+    _core_coverage_mark("_agent_context_field_limit_valid")
+    is_number = _core_type_is(value, "number")
+    if is_number:
+        non_negative = _core_gte(value, 0)
+        return non_negative
+    else:
+        pass
+    return False
+
+
+def _agent_context_field_prompt_configs(options: Any) -> Any:
+    _core_coverage_mark("_agent_context_field_prompt_configs")
+    empty_list = []
+    camel = _core_get(options, "contextFields", empty_list)
+    raw = _core_get(options, "context_fields", camel)
+    configs = {}
+    is_list = _core_type_is(raw, "list")
+    if is_list:
+        for entry in raw:
+            is_object = _core_type_is(entry, "object")
+            if is_object:
+                field = _core_get(entry, "field", "")
+                config = {}
+                has_keep = _core_map_contains(entry, "keepInPromptChars")
+                if has_keep:
+                    keep = _core_get(entry, "keepInPromptChars", 0)
+                    reverse_raw = _core_get(entry, "reverseTruncate", False)
+                    reverse = _core_eq(reverse_raw, True)
+                    config["kind"] = "truncate"
+                    config["keepInPromptChars"] = keep
+                    config["reverseTruncate"] = reverse
+                else:
+                    max = _core_get(entry, "promptMaxChars", 1200)
+                    max_none = _core_is_none(max)
+                    if max_none:
+                        max = 1200
+                    else:
+                        pass
+                    config["kind"] = "threshold"
+                    config["promptMaxChars"] = max
+                configs[field] = config
+            else:
+                pass
+    else:
+        pass
+    return configs
+
+
+def _agent_inline_context_field_tokens(state: Any, inputs: Any) -> list[Any]:
+    _core_coverage_mark("_agent_inline_context_field_tokens")
+    empty_map = {}
+    options = _core_get(state, "options", empty_map)
+    configs = _agent_context_field_prompt_configs(options)
+    tokens = []
+    for field in inputs:
+        name = _core_get(field, "name", None)
+        configured = _core_map_contains(configs, name)
+        if configured:
+            attrs = {}
+            type = _core_get(field, "type", None)
+            description = _core_get(field, "description", None)
+            title = _core_get(field, "title", None)
+            internal = _core_get(field, "is_internal", False)
+            attrs["name"] = name
+            attrs["type"] = type
+            attrs["description"] = description
+            attrs["title"] = title
+            attrs["is_optional"] = True
+            attrs["is_internal"] = internal
+            attrs["is_cached"] = True
+            cached_field = _core_record_new("Field", attrs)
+            rendered = _signature_render_field_impl(cached_field)
+            tokens.append(rendered)
+        else:
+            pass
+    return tokens
+
+
+def _agent_estimate_value_size(value: Any) -> number:
+    _core_coverage_mark("_agent_estimate_value_size")
+    is_string = _core_type_is(value, "string")
+    text = ""
+    if is_string:
+        text = value
+    else:
+        text = _core_json_stringify(value)
+    units = _core_string_utf16_units(text)
+    size = _core_len(units)
+    return size
+
+
+def _agent_context_field_inline_value(value: Any, config: Any) -> Any:
+    _core_coverage_mark("_agent_context_field_inline_value")
+    out = {}
+    out["inlined"] = False
+    kind = _core_get(config, "kind", "threshold")
+    is_threshold = _core_eq(kind, "threshold")
+    if is_threshold:
+        max = _core_get(config, "promptMaxChars", 1200)
+        size = _agent_estimate_value_size(value)
+        fits = _core_lte(size, max)
+        if fits:
+            out["inlined"] = True
+            out["value"] = value
+        else:
+            pass
+        return out
+    else:
+        pass
+    is_string = _core_type_is(value, "string")
+    if is_string:
+        pass
+    else:
+        return out
+    keep = _core_get(config, "keepInPromptChars", 0)
+    reverse = _core_get(config, "reverseTruncate", False)
+    units = _core_string_utf16_units(value)
+    total = _core_len(units)
+    out["inlined"] = True
+    whole = _core_lte(total, keep)
+    if whole:
+        out["value"] = value
+        return out
+    else:
+        pass
+    negative_keep = _core_mul(keep, -1)
+    dropped = _core_add(total, negative_keep)
+    if reverse:
+        suffix = _context_map_utf16_suffix(value, keep)
+        reversed = _core_string_format("[truncated {} chars]...{}", dropped, suffix)
+        out["value"] = reversed
+    else:
+        prefix = _agent_utf16_prefix(value, keep)
+        forward = _core_string_format("{}...[truncated {} chars]", prefix, dropped)
+        out["value"] = forward
+    return out
+
+
+def _agent_add_inline_context_values(state: Any, values: Any, context: Any) -> Any:
+    _core_coverage_mark("_agent_add_inline_context_values")
+    empty_map = {}
+    options = _core_get(state, "options", empty_map)
+    configs = _agent_context_field_prompt_configs(options)
+    for name in configs:
+        present = _core_map_contains(context, name)
+        if present:
+            config = _core_get(configs, name, None)
+            value = _core_get(context, name, None)
+            inline = _agent_context_field_inline_value(value, config)
+            inlined = _core_get(inline, "inlined", False)
+            if inlined:
+                inline_value = _core_get(inline, "value", None)
+                values[name] = inline_value
+            else:
+                pass
+        else:
+            pass
+    return values
+
+
+def _agent_context_field_prompt_mode(state: Any, name: str, value: Any, mode: str) -> str:
+    _core_coverage_mark("_agent_context_field_prompt_mode")
+    empty_map = {}
+    options = _core_get(state, "options", empty_map)
+    configs = _agent_context_field_prompt_configs(options)
+    configured = _core_map_contains(configs, name)
+    if configured:
+        pass
+    else:
+        return mode
+    config = _core_get(configs, name, None)
+    inline = _agent_context_field_inline_value(value, config)
+    inlined = _core_get(inline, "inlined", False)
+    kind = _core_get(config, "kind", "threshold")
+    is_threshold = _core_eq(kind, "threshold")
+    if is_threshold:
+        max = _core_get(config, "promptMaxChars", 1200)
+        if inlined:
+            inline_mode = _core_string_format("inline (<={} chars)", max)
+            return inline_mode
+        else:
+            pass
+        runtime_mode = _core_string_format("runtime-only (>{} chars)", max)
+        return runtime_mode
+    else:
+        pass
+    is_string = _core_type_is(value, "string")
+    if is_string:
+        pass
+    else:
+        return "runtime-only (keepInPromptChars requires string)"
+    keep = _core_get(config, "keepInPromptChars", 0)
+    units = _core_string_utf16_units(value)
+    total = _core_len(units)
+    whole = _core_lte(total, keep)
+    if whole:
+        whole_mode = _core_string_format("inline (<={} chars)", keep)
+        return whole_mode
+    else:
+        pass
+    reverse = _core_get(config, "reverseTruncate", False)
+    if reverse:
+        last_mode = _core_string_format("inline-truncated(last {} chars of {})", keep, total)
+        return last_mode
+    else:
+        pass
+    first_mode = _core_string_format("inline-truncated(first {} chars of {})", keep, total)
+    return first_mode
 
 # END AXIR CORE EMITTED FUNCTIONS
