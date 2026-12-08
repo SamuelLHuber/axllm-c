@@ -1605,16 +1605,22 @@ th {
   overflow-x: auto;
 }
 
-.svg-figure img {
+.svg-figure img,
+.svg-inline svg {
   display: block;
   width: 100%;
   height: auto;
   border-radius: 0;
 }
 
+.svg-inline svg {
+  max-width: 44rem;
+  overflow: visible;
+}
+
 .mermaid-frame pre,
 pre.mermaid {
-  min-width: 34rem;
+  min-width: 0;
   margin: 0;
   border: 0;
   background: transparent;
@@ -2944,6 +2950,14 @@ pre.mermaid {
   margin: 0;
 }
 
+.home-flow-mermaid {
+  align-items: center;
+}
+
+.home-flow-mermaid > .home-flow-code {
+  grid-column: 1 / -1;
+}
+
 .home-section-label {
   color: var(--faint);
   font-size: 0.78rem;
@@ -4248,10 +4262,6 @@ pre.mermaid {
     min-width: 0;
   }
 
-  .mermaid-frame pre,
-  pre.mermaid {
-    min-width: 32rem;
-  }
 }
 
 @media (max-width: 560px) {
@@ -4572,19 +4582,6 @@ pre.mermaid {
 
 .home-lede-lang {
   color: var(--heading);
-}
-
-.home-skills-note {
-  margin: 1rem 0 0;
-  color: var(--muted);
-  font-size: 0.92rem;
-  line-height: 1.55;
-}
-
-.home-skills-note a {
-  color: var(--heading);
-  text-decoration: underline;
-  text-underline-offset: 3px;
 }
 
 .home-actions .home-hero-stats {
